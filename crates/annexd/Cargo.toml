@@ -1,0 +1,25 @@
+[package]
+name = "annexd"
+description = "annex PC daemon: virtual monitor, NVENC, UDP stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+annex-proto.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync", "signal", "io-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-journald.workspace = true
+wayland-client.workspace = true
+wayland-backend.workspace = true
+wayland-scanner.workspace = true
+pipewire.workspace = true
+ffmpeg-next = { workspace = true, features = ["codec", "format"] }
+nix = { workspace = true, features = ["time", "poll", "hostname", "fs"] }
+getrandom = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

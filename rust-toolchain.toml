@@ -1,0 +1,4 @@
+[toolchain]
+channel = "1.96.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf"]

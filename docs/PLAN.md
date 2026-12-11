@@ -1,0 +1,379 @@
+# annex: plan
+
+The Surface RT as a wireless third monitor for the Arch PC. A daemon on the PC creates a
+virtual 1366x768 monitor in KDE, encodes it with NVENC and streams it over the LAN. A
+fullscreen app on the Surface (launched from rtshell) decodes it in hardware, shows it at
+60 Hz, and sends multi-touch back, which the PC injects as a real touchscreen on that
+monitor. Pairing is automatic over a LAN broadcast, with one confirmation the first time.
+
+Status: plan agreed in outline 2026-12-10. M0 done 2026-12-10. M1 started 2026-12-11: workspace
+scaffolded, annexd streams to annex-view on loopback (next-session.md has the numbers).
+
+## 1. Hard invariants
+
+1. **Native resolution, stable 60 Hz.** The virtual monitor is exactly 1366x768 at 60 Hz. No
+   scaling on either side. While the picture changes, every frame KWin produces is shown on
+   the Surface, in order, one vblank each: skipped or repeated vblanks are counted
+   (`annex --stats`) and must stay under 1 per 10 s on a quiet network. (decided 2026-12-10;
+   "stable" added by the user 2026-12-10)
+2. **Follows the Surface's rotation.** Turning the Surface turns the PC monitor (1366x768 <->
+   768x1366) automatically, using rtshell's auto-rotate. See 4.6. (decided 2026-12-10)
+3. **No configuration.** No config file is needed; no IPs or ports typed. Defaults are in
+   code. Env vars only for debugging. (decided 2026-12-10)
+4. **Pair once, then automatic.** Nothing on the LAN can inject input or see the screen
+   without having been accepted once on the PC. The first pairing shows a 4-digit code on
+   both screens plus a KDE notification with Accept/Reject. Keys are remembered on both
+   sides. (decided 2026-12-10)
+5. **Encrypted link.** Video, touch and control are encrypted and authenticated (Noise,
+   ChaCha20-Poly1305). Wi-Fi WPA2 alone doesn't stop other LAN devices. (decided 2026-12-10)
+6. **No CPU pixel copies on the Surface.** Decoded frames go from the hardware decoder to
+   the screen as dmabufs. A full-frame CPU copy costs ~8 ms there (surface-rt notes/04),
+   half the frame budget.
+7. **Touch feedback is local.** The touch circle is drawn on the Surface the moment the
+   finger lands, never waiting for the PC.
+8. **PC side: Wayland + KDE Plasma 6 only.** Daemon/CLI only, no GUI. (decided 2026-12-10)
+9. **No root at run time** on either machine. Anything that needs a system change (a
+   package, a udev rule) goes through arch-config (PC) or the `[surface]` repo / user-run
+   scripts (Surface).
+
+## 2. Targets and budget
+
+| | PC | Surface RT |
+|---|---|---|
+| Hardware | RTX 4070 SUPER (NVENC), wired Ethernet | Tegra 3 (4x Cortex-A9, 2 GB), Marvell 88W8797 Wi-Fi (2x2 11n), tegra_vde H.264 decoder |
+| OS | Arch, KDE Plasma 6.8.4, KWin, PipeWire 1.6, xdg-desktop-portal-kde 6.8.4, libei 1.6 | Arch Linux ARM, own kernel, rtshell (Smithay) on grate (GLES 2.0) |
+| Rust target | x86_64-unknown-linux-gnu | armv7-unknown-linux-gnueabihf (cross-built; `~/Desktop/surface-rt/build/shell/build.sh` pattern) |
+
+Budget (targets; checked in milestone 0 and after each milestone):
+
+- Glass-to-glass latency (PC frame rendered to Surface photons): < 50 ms median, < 80 ms p99.
+- Touch to PC injection: < 10 ms median over Wi-Fi.
+- Bitrate: 8-15 Mbit/s for normal desktop use, capped at 20 Mbit/s. Near 0 when idle
+  (KWin sends no frames when nothing changes).
+- Surface CPU: < 25% of one core while streaming. Surface RSS < 30 MB.
+- PC CPU: < 5% of one core. PC RSS < 50 MB.
+- Frames: 60 Hz, < 1 dropped frame per 10 s on a quiet network.
+
+## 3. Facts already known (2026-12-10)
+
+PC (checked):
+- Portal `ScreenCast.AvailableSourceTypes = 7` (monitor | window | **virtual**), version 5.
+- Portal `RemoteDesktop.AvailableDeviceTypes = 7` (keyboard | pointer | **touchscreen**),
+  version 2 (has `ConnectToEIS`, so input goes through libei).
+- `h264_nvenc` / `hevc_nvenc` / `av1_nvenc` in FFmpeg 9.1. The NVIDIA VA-API driver is
+  decode only, so VA-API encode is out.
+- The portal's virtual source can't be 1366x768: xdg-desktop-portal-kde 6.8.4 offers a fixed
+  list in its dialog (closest 1368x768, default 1920x1080) and the app can't pass a size
+  (only via its own restore data). (M0.4, 2026-12-10)
+- KWin's private `zkde_screencast_unstable_v1` v6 (`stream_virtual_output_with_description`,
+  exact width/height) gives exactly 1366x768 @ 60.00 Hz. KWin 6.8.4 restricts it only for
+  **sandboxed** clients (`wayland_server.cpp` `allowInterface`), so annexd needs no .desktop
+  file. The old `X-KDE-Wayland-Interfaces` note doesn't apply to unsandboxed apps. (M0.4)
+- KScreen remembers a virtual output's position and rotation by name (`Virtual-<name>`):
+  same name = same place next time. (M0.4)
+- The inbound firewall (arch-config `files/etc/nftables.conf`) drops everything from the LAN
+  except mDNS and Spotify; OpenSnitch asks about new outbound programs.
+- PC is wired (192.168.1.159/24); the Surface joins over Wi-Fi on the same /24.
+
+Surface (from surface-rt notes):
+- Wi-Fi associated at MCS15, 144 Mbit/s on 2.4 GHz (notes/08). Real throughput not measured.
+  mwifiex has had command timeouts with power saving (notes/04).
+- `tegra_vde` loads; "works for a subset from userspace" (ROADMAP.md). Never used by us.
+- Display controller: primary plane 67 (RGB), **overlay plane 76 (RGB + YUV)**, cursor 87
+  (notes/12). rtshell scans out a single fullscreen dmabuf on the primary plane today.
+- rtshell runs fullscreen apps with direct scanout; Chromium scrolls at 61 fps that way.
+- rtshell grabs edge swipes (bottom = Home, left = previous app, top = close).
+
+## 4. Architecture
+
+```
+PC (annexd)                                          Surface (annex)
+ zkde_screencast virtual output 1366x768 (KWin)       wayland client, fullscreen in rtshell
+   -> PipeWire stream (BGRx, SHM first)                 UDP rx -> reassemble -> decode queue
+   -> CUDA upload (+ transpose if portrait)             tegra_vde (V4L2 stateless) -> YU12 dmabuf
+   -> NVENC H.264 (low latency, no B-frames)
+   -> packetise, encrypt -> UDP ------------------->    -> wl_surface (linux-dmabuf) at vblank
+ libei (portal RemoteDesktop ConnectToEIS)  <---- TCP   touch -> local circle (subsurface)
+   touch down/motion/up on the virtual monitor          -> encrypt -> TCP control
+ UDP broadcast beacon every 1 s ------------------->    listen, pick the paired PC, connect
+```
+
+### 4.1 Discovery and pairing
+
+- PC broadcasts a beacon on UDP port 47800 to 255.255.255.255 every 1 s while running:
+  `"ANNX"`, protocol version, flags, TCP port (47801), the static public key (32 B, whole: it
+  is public, so no hash is needed), PC name (<= 63 B). Unauthenticated; the handshake proves
+  the key. (decided 2026-12-11)
+- **M1 runs on loopback only** (decided 2026-12-11): without Noise, annexd listens on
+  127.0.0.1 and sends its beacon to 127.0.0.1, so nothing on the LAN can see the screen.
+  M2 moves both to the LAN together with encryption; beacon flag `INSECURE` marks M1.
+- The Surface listens on 47800 and connects to the first beacon whose key it has paired
+  with. If none is paired, it shows the PCs it sees (normally one: it picks it).
+- Control channel: TCP, `TCP_NODELAY`, Noise `XX` handshake (x25519, ChaCha20-Poly1305,
+  BLAKE2s) with static keys on both sides.
+- First contact (unknown peer key): both sides show the same 4-digit code derived from the
+  handshake hash. The PC sends a KDE notification (org.freedesktop.Notifications with
+  Accept/Reject actions). On Accept both store the peer's public key. Later connections
+  with a known key are accepted silently.
+- Keys: PC `~/.local/state/annex/` (key file 0600 + `peers`), Surface the same path.
+- Reject or 60 s timeout: the peer is ignored until the daemon restarts.
+
+### 4.2 Media transport
+
+- Video over UDP, one socket. Each encoded frame is split into packets of at most
+  1200 bytes payload. Header: session id, frame number, packet index/count, flags
+  (keyframe), PC capture timestamp. Encrypted per packet with keys derived from the Noise
+  handshake (nonce = 64-bit packet counter, so packets decrypt independently).
+- Wire format (decided 2026-12-11, `annex-proto`, all little-endian, fixed layouts):
+  - clear text 16 B: kind (1 video, 2 keep-alive), version, reserved u16, session u32,
+    counter u64 (the nonce). Inner 20 B, **encrypted from M2** together with the payload, so
+    it can't be tampered with: frame u32, index u16, count u16, flags u8, pad 3, capture time
+    u64 (PC CLOCK_MONOTONIC, us). Then <= 1200 B payload, then the 16 B tag (M2). Max datagram
+    1252 B (1280 with IP/UDP): never fragments. Max frame 2 MiB (the Surface's bitstream buffer).
+  - Fragment `i` is bytes `[i * 1200, ...)` of the frame, so the receiver writes it straight
+    into place (on the Surface: the bitstream GEM buffer).
+  - Keep-alive after 1 s without a frame, then every 1 s: names the last frame sent, so a
+    frame lost entirely before a pause is noticed.
+  - Receiver: at most two frames pending; a packet of a third frame, or 25 ms without a packet,
+    declares the oldest lost (one frame of reordering tolerated). Frames go out in order; a
+    P-frame only if the one before it went out; a complete keyframe supersedes older pending
+    frames. Frame numbers start at 0 each session.
+  - M2 nonces: one Noise key per direction for both channels; snow's stateless transport with
+    TCP nonces counting from 0 and UDP nonces `2^63 + counter`, so they never collide.
+- Keyframe requests (decided 2026-12-11): the viewer asks at once when it needs one (not in
+  the first 500 ms of a session: the stream starts with one), then every 500 ms while it
+  still needs one (the keyframe may be lost too). The request carries the last decoded frame;
+  annexd skips it if a newer keyframe went out < 500 ms ago, and forces at most one per 500 ms.
+- Control channel (TCP): `u16` length + body (one Noise message from M2), body = type byte +
+  fixed fields: Hello (version, UDP port), Welcome (session, 1366, 768), KeyframeRequest,
+  Ping/Pong (viewer every 1 s; Pong carries the PC clock for the offset), Bye (reason). Either
+  side drops the session after 3 s of silence. One viewer at a time; others get Bye(Busy).
+- Loss: a frame with a missing packet is dropped. The Surface asks for a fresh keyframe on
+  the control channel (rate-limited to 2/s). Plan B if keyframes are too big for Wi-Fi
+  bursts: NVENC intra refresh (whole picture refreshed over ~0.5 s, no big I-frames). It
+  depends on what tegra_vde supports, checked in milestone 0: intra refresh decodes fine.
+  M0.1 (5 GHz, 2026-12-10): loss comes in bursts of 10-100 ms roughly every 30 s, nothing
+  in between; how to hide those is open (section 8).
+- The PC paces sending (no 100 kB bursts into the Wi-Fi queue): spread packets over ~4 ms.
+  Implemented as a rate: groups of ~4 datagrams (4.8 kB) at 150 Mbit/s, so a 70 kB keyframe
+  takes ~3.7 ms and a 25 kB frame ~1.3 ms (`ANNEX_PACE_MBPS` to change it while debugging).
+- Touch and control over the TCP channel: small, must not be lost, and a retransmit on a
+  LAN costs a few ms.
+
+### 4.3 PC daemon (`annexd`)
+
+- Monitor: KWin `zkde_screencast_unstable_v1.stream_virtual_output_with_description`
+  ("annex", "Surface RT", 1366x768, scale 1, cursor embedded). annexd is a plain Wayland
+  client for this. (decided 2026-12-10 after M0.4; the portal's virtual source can't be 1366)
+- Input: one portal `RemoteDesktop` session, device type touchscreen only, persist mode 2;
+  the restore token is stored in `~/.local/state/annex/`, so the permission prompt appears
+  only the first time (with the token: portal + EIS ready in 14 ms, no prompt).
+- PipeWire stream from KWin's node (format BGRx, max 60 fps; SHM and dmabuf offered):
+  start with SHM/memfd BGRx (upload measured below), dmabuf->CUDA import only if
+  measurements say so.
+- Encoder: FFmpeg `h264_nvenc` (input `bgr0`, colour conversion on the GPU), preset p1,
+  tune `ull`, `zerolatency`, no B-frames, `delay 0`, CBR/VBR capped at 20 Mbit/s, one slice,
+  **Main profile with CAVLC (`-coder cavlc`), Level 4.2** (M0.2, 2026-12-10: tegra_vde has
+  no CABAC, the driver rejects it as "unsupported by hardware", and no High; Baseline and
+  Main+CAVLC, with and without intra refresh, decode bit-exact). Infinite GOP + keyframe on
+  request. As built (2026-12-11): VBR 12 Mbit/s average, 20 max, VBV 666 kbit (two frames at
+  the cap), `g` = 2^31-1, `forced-idr`; time base 1 us with capture times as pts (frames come
+  only on damage). Checked in the output: Main, level 4.2, `entropy_coding_mode_flag` 0, one
+  slice, 3 ref frames, coded 1376 with right crop 10, one IDR per session unless requested.
+- Threads (2026-12-11): tokio current-thread for TCP + beacon; per session a Wayland thread
+  holding the zkde output, the PipeWire main loop encoding in its process callback (one copy
+  into the AVFrame; NVENC uploads), and a sender thread (packetise, pace, keep-alive, stats).
+- Debugging: `ANNEX_TEST_SOURCE=<raw bgr0 1366x768 clip>|pattern` replaces KWin with a 60 Hz
+  source (a locked session paints nothing on the virtual output); `ANNEX_LOG=debug`.
+- Frames only when KWin sends them (damage). On no new frame for 1 s send a small
+  keep-alive so the Surface knows the link is up.
+- Input: `ConnectToEIS` -> libei. KWin's "eis absolute device" (touch + absolute pointer)
+  has one region per output, `mapping_id` = output name (`Virtual-annex`), in global logical
+  pixels; KWin rebuilds the device when outputs change. Touch positions arrive normalised
+  0..1 in the Surface's current orientation and are mapped into that region. Up to 10
+  contacts. (M0.5: a libei drag landed pixel-exact on the virtual monitor.)
+- The virtual monitor exists only while a Surface is connected (stream closed on
+  disconnect, so KDE removes the monitor and moves windows back).
+- Firewall: the Surface's TCP connection to annexd's port needs one LAN-only accept rule in
+  arch-config's nftables.conf (`lan` chain), and OpenSnitch an allow rule for annexd. Video
+  is sent from the PC (outbound), so it needs no inbound rule. (M1)
+- Runs as a systemd user service; logs to the journal.
+
+### 4.4 Surface app (`annex`)
+
+- Wayland client for rtshell: xdg-toplevel fullscreen, `.desktop` entry so it's on Home.
+- While running: idle inhibit (no screen dimming), Wi-Fi power save off via NetworkManager
+  D-Bus if allowed unprivileged (else a documented system change), restore on exit.
+- Decode: tegra_vde through the V4L2 stateless H.264 API (request API). **All V4L2 buffers
+  (capture and bitstream) are tegra-drm GEM buffers** allocated on `/dev/dri/renderD128` (no
+  root) and imported as DMABUF; the bitstream is written through a write-combined mmap. The
+  capture dmabufs (YM12: 3-plane YU12, pitch 1376/688, coded 1376x768) are attached to the
+  wl_surface with linux-dmabuf. Driver-allocated MMAP buffers are cached (`vb2_dma_sg` with the
+  IOMMU) and cost ~9 ms CPU per frame in cache maintenance; DMABUF on both queues ~0.9 ms
+  (M0.3, 2026-12-10). The bitstream buffer must be >= 2 MiB (driver minimum). Two options,
+  decided by milestone 0:
+  a. GStreamer `v4l2slh264dec` + appsink (dmabuf) — mature parser, but a big dependency.
+  b. Own Rust code: an H.264 SPS/PPS/slice-header parser + V4L2 request ioctls. More work,
+     no GStreamer, full control. Preferred if (a) proves tegra_vde works and the slice
+     parameters stay simple (one slice, no B-frames, CAVLC only: tegra_vde has no CABAC).
+- Presentation: newest complete decoded frame is committed after each `wl_surface.frame`
+  callback; older ones are dropped (no queue growth = bounded latency).
+- 1366 isn't a multiple of 16: the stream is coded at 1376x768 with SPS cropping to 1366;
+  the Wayland buffer uses a viewport or the crop (checked in milestone 0).
+- Touch: `wl_touch` down/motion/up/frame/cancel -> normalised positions -> control channel.
+  Each contact gets a feedback circle like Windows 8: a soft translucent disc that appears
+  at once under the finger, follows it, and fades and shrinks out over ~250 ms after lift.
+  Drawn in a small wl_subsurface (one per contact, ~80x80 px, ARGB). rtshell composites
+  only while a circle is shown; otherwise the video stays in direct scanout.
+- Status screen when not streaming: "Looking for your PC…", the pairing code, "Connected"
+  -> video. Drawn with a minimal renderer (SHM is fine for these static screens).
+
+### 4.5 Changes needed in rtshell (surface-rt project)
+
+1. **YU12 dmabufs on the overlay plane (76)** for a fullscreen client. rtshell today offers
+   only formats grate's GL can import (AR24 AB24 XR24 XB24 AR15 AR12 RG16 AYUV XYUV: no YU12,
+   M0.3) and rejects other buffers, so it needs YU12 LINEAR in the scanout tranche and import
+   check, plus a scanout-only render element for such a surface. There is **no GPU fallback**
+   (grate can't sample YU12): when the video can't be on a plane (animations, Overview) rtshell
+   shows black or a placeholder. **Underlay** (decided 2026-12-10, M0.3): the video plane goes
+   below the primary (overlay 76 zpos 0, primary 67 zpos 1) and rtshell keeps compositing its UI
+   (touch circles, banners, OSK) on the primary, transparent (alpha 0) where the video shows.
+   Tested from vdec's own KMS code: full-screen YU12 on 76 works, and Tegra30 blends the AR24
+   primary's per-pixel alpha over it, including partial alpha (50 % band see-through).
+   Fallbacks not needed: plane 87 also takes YU12, and planes have `colorkey.*` properties.
+2. **Edge gestures while annex is in front.** Options: (a) keep only bottom-edge Home, pass
+   the other edges through; (b) pass all edges through, exit with a 3-finger gesture or the
+   Windows key. Open question.
+3. Optional: `wp_presentation` feedback for latency measurement, if rtshell lacks it.
+4. Direct scanout of a fullscreen buffer whose `wl_surface.set_buffer_transform` matches
+   the output's rotation (see 4.6), so a portrait annex stays in direct scanout. **Required**:
+   the planes rotate only 0/180 (+ reflections) and the YU12 buffer can't be composited.
+   Smithay already computes plane transform = buffer transform x inverse output transform =
+   Normal in that case (M0.3, from code; untested).
+5. **A 60.00 Hz mode on the panel** (decided 2026-12-10, M0.3). The LVDS panel's preferred mode
+   (71.98 MHz, 1542 x 778) really runs at **61.83 Hz**: the display clock comes from pll_p
+   (408 MHz) divided in half steps, so it gets 408 / 5.5 = 74.18 MHz. KWin's virtual output is
+   fixed at 60 Hz (zkde_screencast has no refresh argument), and a 60 Hz source on a 61.8 Hz
+   panel repeats ~1.8 frames/s. So rtshell sets a custom mode with more blanking at the same
+   clock: **htotal 1567, vtotal 789, clock 74181 kHz** (syncs unchanged; nominal 60.00003 Hz,
+   measured 59.9905 Hz against the monotonic clock). The clock must be requested just below
+   74.1818 MHz, or the divider rounds to 5.0 (81.6 MHz). The whole session then runs at 60 Hz.
+   Tested with vdec: no visible difference from the native mode. Alternatives rejected: a KWin
+   patch for a 61.8 Hz virtual output (a maintained distro patch); a kernel change to use
+   pll_d (surface-rt kernel, could still be done there later).
+
+### 4.6 Rotation
+
+- rtshell already auto-rotates (iio-sensor-proxy, surface-rt notes/20). annex learns the
+  orientation from rtshell (output transform / fullscreen configure size) and sends it to
+  the PC on the control channel.
+- annexd rotates the virtual output to match (KWin output management, as `kscreen-doctor
+  output.Virtual-annex.rotation.left` does, 22 ms) and sets it explicitly at every start,
+  because KScreen remembers the last rotation by name. Windows stay on the monitor.
+- KWin then streams the monitor upright (768x1366). annexd turns it back to the panel's
+  orientation on the GPU (`transpose_cuda`, no measurable cost at ~800 fps) before NVENC,
+  so the stream is always 1366x768 (coded 1376x768) and the Surface decoder never changes
+  size. annex attaches it with a buffer transform, so rtshell can scan it out unrotated
+  (4.5.4).
+- Touch: annex sends positions normalised in its own (rotated) surface coordinates, which
+  match the rotated region on the PC directly.
+- During the switch: one keyframe after the change; the Surface keeps the old picture
+  until the first rotated frame arrives.
+
+## 5. Layout
+
+```
+annex/
+  Cargo.toml                 workspace
+  crates/annex-proto/        wire format, Noise setup, packetiser (no I/O; unit tested)
+  crates/annexd/             PC daemon (x86_64)
+  crates/annex/              Surface app (armv7; from M3)
+  crates/annex-view/         x86 test viewer: FFmpeg software decode, sctk window (M1)
+  dist/                      systemd user unit, .desktop file, PKGBUILDs
+  docs/PLAN.md, docs/next-session.md
+  justfile                   check, build-pc, build-surface, deploy-surface, bench
+```
+
+## 6. Dependencies (proposed; ask before adding others)
+
+Shared: `snow` (Noise), `rand_core`/`getrandom`, `thiserror`, `tracing` + `tracing-journald`,
+`tracing-subscriber` (stderr logs; added 2026-12-11).
+PC: `ashpd` (portals; tokio), `reis` (libei client, via ashpd), `pipewire` (pipewire-rs),
+`ffmpeg-next` (NVENC via system FFmpeg; features codec + format), `zbus` (notifications; comes
+with ashpd), `tokio`, `wayland-client`/`wayland-scanner` (zkde_screencast), `nix`.
+annex-view (PC test tool): `ffmpeg-next` (+ software-scaling), `smithay-client-toolkit`
+(added 2026-12-11).
+Surface: `smithay-client-toolkit` / `wayland-client`, `nix` (V4L2 ioctls, dmabuf),
+maybe `gstreamer` (option a), no async runtime (a `calloop` or plain poll loop).
+No tokio on the Surface (memory and wakeups).
+
+## 7. Milestones
+
+**M0: spikes.** Each answers one risk; numbers go in next-session.md. 4, 5 and the NVENC part
+done 2026-12-10 (PC only); 1-3 need the Surface.
+1. Wi-Fi: `iperf3` Surface <-> PC, UDP at 20 Mbit/s for 60 s: loss and jitter; 2.4 vs 5 GHz;
+   power save on vs off.
+2. tegra_vde: decode a 1366x768 60 fps NVENC low-latency H.264 test clip of desktop use with
+   `gst-launch-1.0 ... v4l2slh264dec ! fakesink sync=false`: sustained fps, CPU, which
+   profiles/levels/entropy modes work, cropping.
+3. Display path: a YU12 dmabuf from the decoder shown fullscreen under rtshell. Is it on the
+   overlay plane, or composited, and at what cost? Partly done 2026-12-10: rtshell can't take
+   YU12 today (needs 4.5.1); plane 76 accepts YU12 1366x768 (modetest); decoder CPU solved
+   with DMABUF buffers (0.9 ms/frame). Then from vdec's own KMS code: full-screen YU12 on
+   plane 76, underlay with alpha works, 0-1 repeated vblanks per 720, 1.2 ms/frame for decode
+   and display; the panel runs at 61.83 Hz, fixed by a custom mode (4.5.5). Left: the rtshell
+   change, rotation.
+4. PC: portal virtual source — can we get exactly 1366x768@60? **No** (fixed list, 1368x768
+   closest). `zkde_screencast` gives exactly 1366x768@60, no .desktop file needed. NVENC
+   p50 1.2 ms/frame. Done 2026-12-10.
+5. PC: libei touchscreen via the portal lands on the virtual monitor. **Yes**, pixel-exact.
+   Done 2026-12-10.
+6. Rotation (added 2026-12-10): rotated virtual output streams upright 768x1366; GPU
+   transpose back is free. Done on the PC; the Surface side (rtshell orientation to annex,
+   scanout with buffer transform) is checked with M0.3.
+
+**M1: PC daemon streams to a PC test viewer.** Portal session, PipeWire, NVENC, UDP,
+beacon. A tiny `annex-view` for x86 (FFmpeg software decode) to test without the Surface.
+**M2: pairing and encryption.** Noise XX, codes, KDE notification, stored keys; touch from
+`annex-view` injected via libei.
+**M3: Surface app.** Discovery, decode on tegra_vde, dmabuf display, touch + circles.
+Needs the rtshell changes from 4.5.
+**M4: polish.** Latency/frame-drop stats (`annex --stats`), loss recovery tuning, systemd
+user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
+
+## 8. Open questions
+
+- Edge gestures while annex is in front (4.5.2).
+- H.264 vs HEVC: tegra_vde is H.264 only, so H.264. (decided 2026-12-10)
+- ~~Does the KDE portal let us set the virtual monitor's size?~~ No; zkde_screencast instead.
+  (M0.4, 2026-12-10)
+- Wi-Fi power save: can the app turn it off without root?
+- Wi-Fi loss bursts (10-100 ms, ~every 30 s on 5 GHz, M0.1): cause (AP scanning? RF?) and
+  how to stay within "< 1 dropped frame per 10 s" (fix the cause, retransmit on NACK, or
+  accept them as the exception).
+- ~~Decoder CPU: ~9 ms of kernel time per frame in tegra_vde (M0.2)~~ Cache maintenance on
+  the MMAP capture and bitstream buffers. Tegra GEM dmabufs on both queues: ~0.9 ms/frame,
+  116 fps max, bit-exact (M0.3, 2026-12-10).
+- ~~Does the virtual monitor keep its position between sessions?~~ Yes: KScreen remembers
+  it (and its rotation) by name, and with zkde_screencast annexd picks the name. (M0.4)
+- Clock drift: the Surface and PC clocks differ by ~0.016 % even with the 60 Hz mode (4.5.5),
+  so one frame is skipped or repeated every ~1-2 min. Within budget; annex needs a rule for it
+  (skip the oldest when two frames wait, repeat when none) and counts it in `--stats`.
+- Should the Type Cover's keyboard and touchpad also be forwarded? (Not in scope now.)
+- **Cost of a lost frame** (M1, 2026-12-11): with an infinite GOP every loss freezes the
+  picture until a keyframe; a lost keyframe (57-73 packets) waits out the 500 ms limit. With
+  0.5 % random datagram loss on loopback the viewer showed 12-31 fps. Candidates: NACK +
+  retransmit of missing fragments (RTT is ~0.1 ms on loopback, a few ms on Wi-Fi), a shorter
+  re-request interval, intra refresh (plan B). Decide with M0.1's burst pattern in mind.
+- **PC RSS budget** (M1, 2026-12-11): annexd is 200-275 MB RSS while streaming, ~120 MB of it
+  the NVIDIA driver's CUDA context (`/dev/nvidiactl` 78 MB, libcuda 19 MB, zero-page maps),
+  ~35 MB its own heap, 12 MB KWin's shared PipeWire buffers; 25 MB idle, 62 MB after a
+  session. The < 50 MB budget can't hold with NVENC through FFmpeg: change the budget, or
+  measure NVENC through `nvEncodeAPI` directly.
+
+## 9. Threat model
+
+Protects against: other devices on the LAN watching the stream, injecting touch, or posing
+as the PC or the Surface after pairing. Doesn't protect against: someone who accepts a
+rogue device at the first-pairing prompt without checking the code; malware running as the
+user on either machine (it can read the key files); denial of service on the LAN.

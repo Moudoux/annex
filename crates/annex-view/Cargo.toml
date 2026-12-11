@@ -1,0 +1,20 @@
+[package]
+name = "annex-view"
+description = "x86 test viewer for annexd: FFmpeg software decode in a Wayland window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+annex-proto.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+smithay-client-toolkit.workspace = true
+wayland-client.workspace = true
+ffmpeg-next = { workspace = true, features = ["codec", "format", "software-scaling"] }
+nix = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

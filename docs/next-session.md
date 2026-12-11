@@ -1,0 +1,469 @@
+# Next session
+
+Updated 2026-12-11: **M1 mostly done.** Workspace scaffolded; `annexd` streams KWin's virtual output (or a test
+clip) through NVENC over UDP to `annex-view` on loopback at 60 fps, with keyframe recovery. Left in M1: see the
+real desktop through `annex-view`'s window (the session was locked while building, see "M1" below). Next: M2.
+
+## Start here (next session)
+
+1. **Finish M1 with the user at the desk** (session unlocked): `just daemon`, then `just view` (window). Drag a
+   window or play a video on the "annex" monitor (KDE places it right of the others; KScreen remembers it as
+   `Virtual-annex`). Check: picture correct, cursor embedded, `window: 60 fps shown` while something moves,
+   annexd stats (`capture->sent`) and viewer stats (`capture->decoded`, `capture->commit`). Then the motion
+   script: `scratch/m1/motion.sh 20` (ffplay pattern fullscreen on the output; `--headless` for numbers).
+2. The user applies the arch-config changes (uncommitted there, see "arch-config" below); needed from M2, when
+   annexd listens on the LAN.
+3. **M2**: Noise XX (snow stateless transport, nonces as in PLAN 4.2), static keys in `~/.local/state/annex/`
+   (secrets: never print), 4-digit code + KDE notification Accept/Reject, then LAN binding and broadcast beacon;
+   libei touch from `annex-view` (mouse as touch) through the portal (restore token as in M0.5).
+4. Then M3 (Surface app).
+
+Decisions waiting for the user (none blocks M2):
+- PLAN 8 **cost of a lost frame**: freeze until a keyframe; numbers below. Options: NACK + retransmit, shorter
+  re-request, intra refresh. Needed before M3/M4 tuning.
+- PLAN 8 **PC RSS budget**: 200-275 MB while streaming, mostly the NVIDIA driver; the 50 MB budget can't hold
+  with NVENC through FFmpeg.
+- PLAN 4.4 decoder: (a) GStreamer vs (b) own Rust (`scratch/m0/vdec`: bit-exact, ~0.9 ms/frame with GEM
+  dmabufs on both queues). Evidence favours (b); decide with the user before M3.
+- PLAN 4.5.2 edge gestures while annex is in front: the user's decision, before M3.
+- Public GitHub repo (`Moudoux/annex`, MIT) or private, and CI: not decided. No remote, no CI yet. If public,
+  set `git config user.email` to the noreply address before the first commit.
+
+Other open items:
+- Rotation (PLAN 4.5.4/4.6): untested on the Surface (buffer transform = output transform must keep the video
+  on plane 76; rtshell log `video elements=N on_plane=M`). Postponed by the user 2026-12-10; needed for portrait.
+  annexd does not yet set the output's rotation explicitly at start (CLAUDE.md gotcha); do it with rotation.
+- rtshell with annex support is not packaged: it runs from `~/rtshell/rtshell-annex` behind a one-shot
+  wrapper `~/rtshell/rtshell`. Packaging is a surface-rt task (user installs).
+- M0.1 Wi-Fi leftovers (10-minute run, power save, 2.4 vs 5 GHz): tune the loss strategy, not blocking.
+
+## State
+
+- Plan in `docs/PLAN.md` (source of truth); 2026-12-11 added the concrete wire format, keyframe policy, pacing,
+  M1 loopback rule, encoder settings as built, two open questions (PLAN 4.1, 4.2, 4.3, 6, 8).
+- Code committed on `master` (from the first commit; no remote, author is the global git identity: if the repo goes public, reset the author to the noreply address before pushing): Cargo workspace (edition 2024, toolchain 1.96.1), `just check`
+  green (fmt, clippy -D warnings, 33 tests). `crates/annex-proto` (no I/O, also checks for armv7),
+  `crates/annexd`, `crates/annex-view`. Dependencies as PLAN 6 (2026-12-11 added `tracing-subscriber` and
+  `smithay-client-toolkit` for annex-view, as the user allowed "do what you think is good").
+- `scratch/m1/` (gitignored): `motion.sh` (viewer + ffplay pattern moved onto `Virtual-annex` by a KWin
+  script), `gst-check.sh` (KWin's stream without annexd, through `pipewiresrc`), logs, dumped `.h264`.
+- `scratch/m0/`: spikes as before; `clip.bgr0` (755 MB) is now `just daemon-clip`'s source, keep it.
+- arch-config (uncommitted there, the user applies with taskpod): `arch/files/etc/nftables.conf` `lan` chain
+  accepts TCP 47801 (annexd control) from the LAN; `arch/files/etc/opensnitchd/rules/allow-annex.json` allows
+  annexd (`/usr/bin` and dev builds) and annex-view (dev builds) to 127.0.0.1, 192.168.1.x and
+  255.255.255.255; `arch/security.task` comment updated. `nft -c` needs root: the user checks it.
+
+## M1 (2026-12-11)
+
+Everything on this PC over loopback (`annex-view` on the same machine; capture times are CLOCK_MONOTONIC, so
+latency is measured directly).
+
+**KWin source, idle locked session:** virtual output created in 6-59 ms; PipeWire negotiates BGRx 1366x768,
+max 60/1. annexd 25 MB RSS idle; CPU ~0 while nothing changes.
+- **A locked session paints nothing on the virtual output**: with the lock screen up (`org.freedesktop.ScreenSaver
+  GetActive` = true), windows moved there (ffplay pattern, fullscreen or not, GL or SHM client) give no PipeWire
+  frames, through annexd and through `gst-launch pipewiresrc` alike, although the client still gets frame
+  callbacks at 60 Hz. The first ~40 frames after the output appears do come (lock screen / output setup). Not a
+  bug in annexd or KWin's SHM path. (`pipewiresrc path=<node id>` no longer works in PipeWire 1.6: use
+  `target-object=<object.serial>` from `pw-cli info <id>`; zkde's "serial" is not the PipeWire serial.)
+
+**Test clip at 60 Hz** (`ANNEX_TEST_SOURCE=scratch/m0/clip.bgr0`, text scroll + moving window), 20 s, headless:
+
+| | p50 | p99 | max |
+|---|---|---|---|
+| encode (copy + upload + NVENC) | 1.18-1.20 ms | 1.39-1.47 ms | |
+| pace + send | 0.60 ms | 0.87-1.12 ms | |
+| capture -> last datagram sent | 1.80 ms | 2.29-2.42 ms | 7.6 ms (first second) |
+| capture -> decoded (FFmpeg sw, 1 thread) | 2.8-3.0 ms | 3.3-4.1 ms | 13 ms (first second) |
+
+60.0 fps delivered, 0 lost/skipped/late; 6.0-6.2 Mbit/s; 1 keyframe (65.5 kB); largest P 68-70 kB; software
+decode p50 0.9-1.1 ms. Bitstream checked (`trace_headers`): Main, level 42, CAVLC, one slice, 3 refs, coded
+1376 with crop to 1366. Windowed `annex-view` while locked: decoding stays at 60 fps while the window gets no
+frame callbacks (pacing rule holds: decode never waits for the window).
+
+**Loss** (`ANNEX_DROP_PCT=0.5`, random datagrams dropped in the viewer): 12-31 fps shown; per 5 s 17-20 frames
+lost, 129-220 skipped while waiting, 11-12 keyframe requests, 4-7 keyframes (73 kB max); annexd sent 13 keyframes
+per 10 s (the 500 ms gate). Never an undecodable frame shown. Random loss is harsher than M0.1's Wi-Fi (bursts
+every ~30 s, nothing in between), but each loss event costs a visible freeze: PLAN 8.
+
+**Memory**: annexd RSS 200-275 MB while streaming (smaps: `/dev/nvidiactl` 78 MB, libcuda 19 MB, `/dev/zero`
+25 MB, anon 35 MB, KWin's memfd 12 MB), 62 MB after the session, 25 MB before. PLAN 8.
+
+## Checked on the PC (2026-12-10)
+
+KDE 6.8.4; portal ScreenCast source types 7, RemoteDesktop device types 7, v2
+(ConnectToEIS); libei 1.6.0; PipeWire 1.6.12; FFmpeg 9.1 (libavcodec 63.24.100) with
+`h264_nvenc`, `transpose_cuda`; RTX 4070 SUPER, driver 620.85.02; NVIDIA VA-API decode only.
+PC on Ethernet 192.168.1.159/24. Monitors: HDMI-A-1 at 0,0 and DP-3 at 2560,0 (both 2560x1440).
+
+## M0 results (PC side)
+
+**M0.4 virtual monitor.**
+- Portal virtual source: size only from a fixed list in xdg-desktop-portal-kde's dialog
+  (`PipeWireDelegate.qml`: ... 1600x900, **1368x768**, 1280x720; default 1920x1080). Not 1366.
+- `zkde_screencast_unstable_v1` v6 is offered to unsandboxed clients (KWin
+  `allowInterface` only filters sandboxed ones). `stream_virtual_output_with_description`
+  1366x768 scale 1: output `Virtual-annex-spike`, mode **1366x768@60.00**, created in
+  **11 ms**, placed at 5120,0. PipeWire node: BGRA/BGRx, maxFramerate 60/1, SHM + dmabuf
+  (NVIDIA modifiers).
+- Frame pacing with a fullscreen 60 fps test pattern on it: 659 intervals, mean
+  **16.667 ms**, min 16.600, max 16.700, none > 20 ms (pipewiresrc timestamps, so KWin's
+  pacing, not delivery jitter).
+- Rotation: `kscreen-doctor output.X.rotation.left` takes 22 ms; the stream becomes
+  768x1366, picture upright. KScreen remembered the rotation and position for the same
+  output name on the next run.
+
+**NVENC** (`scratch/m0/tools/nvenc_bench.c`, 1366x768 bgr0 from system memory, fed at 60 Hz,
+preset p1, tune ull, zerolatency, delay 0, no B, CBR 12 Mbit/s, VBV 2 frames; clip = fast
+text scroll 240 px/s + moving 420x300 test window; 690 frames each; time = send_frame ->
+packet, including upload and BGR->YUV):
+
+| profile | p50 | p90 | p99 | max | max frame | keyframe |
+|---|---|---|---|---|---|---|
+| baseline | 1.24 ms | 1.46 | 2.45 | 3.90 | 70.2 kB | 68.3 kB |
+| main | 1.27 | 1.36 | 1.84 | 2.48 | 68.3 kB | 68.3 kB |
+| high | 1.26 | 1.30 | 1.38 | 1.58 | 68.0 kB | 68.0 kB |
+| main + intra refresh | 1.18 | 1.26 | 1.34 | 1.52 | 66.9 kB (first) | none |
+
+A keyframe is ~57 packets of 1200 B. GPU rotation: upload + `transpose_cuda` + NVENC runs at
+~810 fps, the same as without the transpose (13.5x vs 12.8x realtime on the 180-frame
+clip).
+
+**M0.5 touch.** Portal RemoteDesktop (TOUCHSCREEN, persist 2): the first run showed the
+prompt (user allowed); with the restore token, portal + EIS handshake were ready in **14 ms**
+with no prompt. KWin's "eis absolute device" (touch + absolute pointer) lists one region per
+output: `HDMI-A-1` 0,0 2560x1440, `DP-3` 2560,0 2560x1440, `Virtual-annex-spike` 5120,0
+1366x768 (mapping_id = output name). A libei touch drag of (-150, +80) on a Konsole titlebar
+on the virtual monitor moved the window by exactly (-150, +80).
+
+## Surface checks (2026-12-10, late evening)
+
+- Kernel 7.0.1-surface-rt-7; rtshell running. Wi-Fi: `mlan0` on "IoT - Trusted",
+  **2.4 GHz channel 1, 20 MHz**, signal -41 dBm, power save **off**; idle link rates rx
+  19.5 Mbit/s (MCS 2), tx 72.2 (MCS 7). 2.4 GHz/20 MHz is tight for 12 Mbit/s at stable
+  60 Hz: iperf3 decides.
+- Wi-Fi chip (mwifiex, phy0): **dual band, 802.11n only (no ac), 2x2** (antennas 0x3),
+  HT40 + SGI on both bands -> max 300 Mbit/s PHY. Ciphers: CCMP-128 only, no SAE, hence it
+  can't join the WPA3 network. Regdomain FR: ch 36-48 23 dBm, 52-140 DFS/no-IR, 149-165 13 dBm.
+  User plans a dedicated 5 GHz 40 MHz WPA2 network (ch 36-48, same LAN for the broadcast).
+- **Now on SSID "Annex"** (2026-12-10, U7 Lite, WPA2, 5 GHz only; "IoT - Trusted" stays saved
+  for the 2.4 GHz comparison). Link: 5240 MHz (ch 48 primary), signal -47 dBm, **rx 300 Mbit/s
+  / tx 270 Mbit/s, MCS 15, 40 MHz** (`iw info` still prints "width 20 MHz": driver
+  reporting). IP unchanged 192.168.1.77, power save off. Idle ping PC -> Surface (20 x 0.2 s):
+  min 2.4, **avg 8.5, max 28.6 ms**, mdev 5.2: high for a LAN; check under steady 60 Hz load
+  (M0.1) before blaming the link (mwifiex/idle wake-ups are suspects).
+- `/dev/video0` = **tegra-vde, stateless** (`S264` parsed slices, frame-based, Annex B start
+  codes; SPS/PPS/decode-params controls). Profiles: **Baseline, Constrained Baseline, Main
+  only (no High)**; level menu goes to 5.1, so 4.2 can be signalled. Capture formats
+  **YM12 / YM21 (3-plane YUV 4:2:0)**, not NV12: M0.3 has to test a planar YUV420 overlay.
+- FFmpeg 9.0.2 (Arch ARM) has no V4L2 request hwaccel (`-hwaccel drm` fails: "No device
+  available"). `h264_v4l2m2m` is stateful only. So M0.2 goes through GStreamer
+  `v4l2codecs` (gst-plugins-bad, not installed yet); annex will use the stateless API itself.
+- Software decode reference (FFmpeg, 4 threads, to null): 720 frames in 6.3 s = **113 fps**,
+  ~27 ms CPU per frame (main and high alike). A fallback at 60 Hz would cost ~1.6 cores
+  plus a CPU copy to the screen, so not acceptable.
+- Package install: the Surface's dbs were a month old and Qt/KF/Plasma had moved, so the
+  install needed a surface-rt rebuild + `-Syu` first (`docs/handoff-surface-update.md`).
+  Done by the user 2026-12-10: Surface on Qt 6.12.1, gstreamer/gst-plugins-bad 1.28.9-3,
+  iperf3 3.22.1.
+
+## M0.1 Wi-Fi (2026-12-10, SSID "Annex", 5 GHz ch 48, 40 MHz)
+
+`iperf3 -s` on the Surface, client on the PC, UDP 20 Mbit/s, 1200-byte datagrams:
+
+| run | direction | loss | jitter |
+|---|---|---|---|
+| 30 s | Surface -> PC (`-R`) | 0 / 62,503 | 0.18 ms |
+| 30 s | PC -> Surface | 259 / 62,502 (0.41 %) | 0.45 ms |
+| 60 s | PC -> Surface | 0.24 %: bursts at 14 s (82), 29 s (20), 37 s (156), 52 s (39) | |
+| 40 s | PC -> Surface | 0.26 %: one burst at 21 s (215) | |
+| 60 s | PC -> Surface | **0** | |
+
+- Loss comes only in **bursts of 20-215 packets (10-100 ms)**, about one per 30 s
+  (6 in 190 s), nothing in between. 215 packets ~ 6 frames in a row.
+- Not the Surface: UDP `RcvbufErrors`/`InErrors` stay 0; the cfg80211 scan cache shows no scan
+  since associating (only "Annex", last seen 527 s ago). Suspects: the U7 Lite (off-channel
+  scans, other clients), RF. Not yet: power save on, 2.4 GHz comparison, a 10-minute run,
+  UniFi settings.
+- Against the invariant (< 1 dropped frame / 10 s): ~6 frames per 30 s would break it, so the
+  cause matters (PLAN 8).
+
+## M0.2 tegra_vde (2026-12-10)
+
+`gst-launch-1.0 filesrc ! h264parse ! v4l2slh264dec ! fakevideosink sync=false`, clips
+1366x768, 12 Mbit/s CBR, NVENC p1/ull:
+
+| clip | result | speed |
+|---|---|---|
+| baseline (CAVLC) | OK, 720 frames | 72 fps |
+| main, main + IR, high (CABAC) | **fail at the first P-frame** | |
+| main + `-coder cavlc` | OK | 72.7 fps, 13.75 ms/frame |
+| main + cavlc + intra refresh | OK, **bit-exact** vs FFmpeg software decode (180 frames, crop to 1366 included) | 72.3 fps |
+| constrained baseline + intra refresh | OK | 73.2 fps |
+
+- **No CABAC**: `tegra-vde/h264.c` returns -EOPNOTSUPP for `ENTROPY_CODING_MODE` ("CABAC
+  unsupported by hardware, requires software preprocessing"). No High either. annexd: Main +
+  CAVLC, Level 4.2 (accepted). Filler NALs (type 12, CBR padding) are harmless.
+- **CPU**: the decode thread never waits on the hardware; it is on-CPU all the time, ~94 %
+  kernel (667 sys vs 39 user ticks): ~9 ms kernel per frame, so throughput caps at ~73 fps and
+  60 fps would cost ~55-80 % of a core (budget: 25 %). Suspect: with the IOMMU the driver uses
+  `vb2_dma_sg` (cached pages), so every QBUF/DQBUF does cache maintenance over the 1.6 MB
+  capture buffer (slow on A9 + PL310). The driver caches dmabuf *imports* (`dmabuf-cache.c`),
+  so capture buffers imported from the display side should avoid it. Not proven: needs a
+  kernel profile (`perf`, not installed; perf_event_paranoid 2) or an import test.
+- With plain `fakesink`, GStreamer copies frames to system memory: 43 fps. Irrelevant for annex.
+- Kernel 7.0.1-surface-rt-7 has `CONFIG_DEBUG_MUTEXES=y`; tegra_vde triggers a one-time
+  `DEBUG_LOCKS_WARN_ON` (mutex unlocked in `tegra_decode_complete` worker, taken in another
+  task). Driver bug, harmless here; worth reporting to surface-rt.
+- Capture format YM12 is 3-plane I420; GStreamer's I420 has 4-byte-aligned strides
+  (1368/684).
+
+## M0.3 display path: findings so far (2026-12-10, code reading + one device run)
+
+- **rtshell does not accept YU12 dmabufs today.** Its linux-dmabuf global and both feedback
+  tranches use the GLES renderer's import formats (`backend/udev.rs` `DmabufFeedbackBuilder::new(
+  render_node, renderer.dmabuf_formats())`; the scanout tranche is plane formats **intersected**
+  with render formats), and `DmabufHandler::dmabuf_imported` (`state.rs`) rejects any buffer GL
+  can't import. Advertised on the device (waylandsink `wldisplay` log): **AR24 AB24 XR24 XB24
+  AR15 AR12 RG16 AYUV XYUV**: no YU12, YUYV, UYVY or R8. So grate can't sample YU12 either: **no GPU
+  composition fallback exists** for the decoder's output.
+- `v4l2slh264dec ! waylandsink` under rtshell therefore fails to negotiate ("Unsupported pixel
+  format", "No support for 1366x768 format UNKNOWN").
+- Smithay DrmCompositor (`compositor/mod.rs` `element_config`) only scans out an element that has
+  `underlying_storage`; a surface whose buffer the renderer couldn't import gets no render element.
+  So rtshell needs a scanout-only element for such a buffer (PLAN 4.5.1).
+- Planes (modetest): primary 67 **zpos 0**, overlay 76 **zpos 1**, cursor 87 zpos 2, all mutable
+  0-255; rotation only rotate-0/180 + reflect-x/y (**no 90°** in hardware). Overlay 76 is above the
+  primary, so anything rtshell composites (touch circles, banners, OSK, Control Center) would be
+  hidden under the video. Options: video as an **underlay** (overlay zpos below primary; Smithay
+  supports underlays with a hole punch; Tegra30 blending of an ARGB primary over it untested), or
+  UI on plane 87 above it.
+- Rotation (1d), from code: plane transform = element buffer transform combined with the inverse
+  output transform, so a buffer with `set_buffer_transform` = output rotation gets a Normal plane
+  transform and can be scanned out. Without it the plane would need 90°, which tegra can't do, and
+  composition can't sample YU12: so PLAN 4.5.4 is **required**, not optional. Untested.
+- Decoder CPU (1c), from code (grate-driver_linux 6.4 tree; running kernel 7.0.1): with the IOMMU
+  tegra_vde uses `vb2_dma_sg_memops` (driver comment: "SG mappings are wasting CPU cache"); for
+  MMAP buffers vb2 calls `dma_sync_sgtable_for_device` on every QBUF and `_for_cpu` on every DQBUF
+  over the whole buffer. For **DMABUF** queues vb2 sets `skip_cache_sync_on_prepare/finish`
+  (`init_buffer_cache_hints`), maps each dmabuf once while the same fd stays on the same index
+  (`dbuf_mapped`), and tegra_vde caches its own IOMMU mapping (`dmabuf-cache.c`). So DMABUF import
+  should remove the per-frame cache maintenance. No `/dev/dma_heap` on the Surface; allocate with
+  tegra GEM on `renderD128` (crw-rw-rw-) and PRIME-export. No gcc or perf on the Surface.
+
+### Plane test (modetest, rtshell stopped, 2026-12-10 21:03)
+
+`scratch/m0/plane/rtshell-wrap.sh`: rtshell killed (SIGKILL; rtshell-session restarts it after
+1 s through `~/rtshell/rtshell`, which the wrapper is for one start, then deletes itself), modetest
+`-a` as alarm in the seat session (no root needed). All atomic commits accepted, no kernel errors:
+YU12 1366x768 fullscreen on plane 76; YU12 683x384 at +341+192; the same with **zpos swapped**
+(76 -> 0, 67 -> 1: video as underlay); YUYV 683x384. zpos restored to 0/1/2 afterwards. The user
+watched: **a gray screen with a small colour-bar rectangle in the middle** (= the 683x384+341+192
+YU12/YUYV cases on plane 76: the overlay shows correctly). Which of the 5 cases they saw is
+unclear: the fullscreen YU12 case (T1) and whether the zpos swap (T3) hid the rectangle were not
+told apart, and the gray primary is unexplained (modetest fills the primary with a pattern, not
+gray). Odd
+pitch 1366/683 accepted. rtshell came back by itself (crash.log has one SIGKILL entry).
+
+**Run 2 (2026-12-10 21:26, user watching, HOLD=10, 10 s gaps, timetable given first)**, own
+fill pattern per case (`-F primary,overlay`). Log `/tmp/plane-test.log` on the Surface.
+- **modetest `-a -s` without `-P` does nothing** (no "setting mode" line): cases A/B (primary
+  only, smpte / plain) and the "zpos restore" step changed nothing on screen; that is why the
+  user saw long stretches with no change. **In atomic mode modetest never sets the primary
+  plane**, so with `-P 76` the rest of the screen is the CRTC with no primary: the **gray
+  background is not a primary-plane fill**. Hence the zpos-swap case (E/T3) had no primary to
+  hide the video and says nothing about underlay blending.
+- User saw only three distinct screens for C-F (YU12 full, YU12 part, YU12 part with zpos swap,
+  YUYV part): "green with vertical gray bars", "a corrupted rectangle in the middle (not full
+  size)", "a gray rectangle of the same size". Which case each was is unclear; run 1's default
+  secondary pattern looked clean (colour bars), so the tiles pattern on odd widths (683 / 341.5
+  chroma) may be modetest's own rendering, not the display. Not worth more modetest runs.
+- zpos after the run: 0/1/2 again (rtshell or a fresh master state resets it).
+- New from `modetest -p`: **plane 87 (cursor, zpos 2) also takes YU12/YU16/YUYV/UYVY**, and planes
+  76 and 87 have a `YUV to RGB CSC` property. Primary 67 is RGB only. So the video could also go
+  on 87 with the UI on 67/76, or 76 below 87.
+- Conclusion: (a) can't settle T1 and the underlay question; move both into vdec's own KMS test
+  (b), where the primary (ARGB, chosen colour and alpha) and real decoded frames are under our
+  control.
+
+### vdec + KMS (`vdec --kms over|under`, rtshell stopped, 2026-12-10 21:33, user watching)
+
+`scratch/m0/vdec/src/kms.rs` (nix only): DRM master on card0 (no root while nobody else holds
+it), PRIME-import the three capture GEM dmabufs of each V4L2 buffer into one YU12 framebuffer
+(pitches 1376/688/688, fb width 1366 = crop, no copy), ARGB dumb buffer on primary 67, atomic
+modeset, then per decoded frame one NONBLOCK + PAGE_FLIP_EVENT commit of plane 76, waiting for the
+previous flip first (ncap = refs + 4: on screen + pending). Run by `scratch/m0/plane/kms-wrap.sh`
+(one-shot rtshell wrapper). Clip `x4-main-cavlc-ir`, 720 frames, 2 MiB DMABUF bitstream.
+
+| case | flips / vblanks | repeated vblanks | process CPU | decode latency p50/p99/max | decode done -> on screen p50/p99/max |
+|---|---|---|---|---|---|
+| over: video zpos 1 full screen over opaque primary | 720 / 720 | **0** | 0.20 user + 1.01 sys = **1.2 ms/frame** | 9.4 / 16.2 / 33.8 ms | 22.0 / 26.4 / 27.5 ms |
+| under: video zpos 0 under ARGB primary zpos 1 | 720 / 721 | 1 | 1.21 ms/frame | 9.2 / 16.0 / 30.0 ms | 22.0 / 26.5 / 27.7 ms |
+
+- **T1 answered: full-screen YU12 on plane 76 works** (user: only the video, no blue/magenta
+  from the primary below).
+- **Underlay works: Tegra30 blends per-pixel alpha of an AR24 primary above the YUV overlay.**
+  User saw the video through the primary with the opaque orange frame, white box and red band on
+  top, no green (= alpha 0 pixels are transparent, not ignored). So rtshell can keep compositing
+  its UI on the primary above the video (hole punch with alpha 0). Not yet confirmed: whether the
+  alpha 128 band was see-through.
+- Display adds ~0.3 ms/frame CPU over decode alone (0.91 paced): **whole path ~1.2 ms/frame,
+  ~7 % of one core**. System busy 1.7-2.0 ms/frame, not comparable to the earlier idle baseline
+  (rtshell was not running here).
+- On-screen latency 22 ms p50 is this test's structure (decode, then wait for the previous flip,
+  then commit = shown one vblank later); annex should commit as soon as a frame is decoded if no
+  flip is pending.
+- Tegra planes have **`colorkey.*` properties** (plane_mask, mode disabled/transparent, mask,
+  min, max): a hardware fallback for underlay, not needed now.
+- **The panel runs at 61.83 Hz, not 60.** `vdec --vblanks 600` (WAIT_VBLANK, no master needed,
+  rtshell running, pipe 1 = CRTC 98): 599 vblanks in 9.688 s, period 16173 us = **61.831 Hz**;
+  the KMS runs agree (720 flips in 11.68 s = 61.6 fps). The mode says clock 71980 kHz, htotal 1542,
+  vtotal 778 = 60.000 Hz, so the real pixel clock is ~74.18 MHz (= 74.25/1.001 MHz, an HDMI rate):
+  probably the Tegra30 PLL_D/disp clock rounding (not checked: needs debugfs as root). **This
+  breaks invariant 1**: a 60 Hz PC monitor on a 61.83 Hz panel repeats ~1.8 vblanks/s (18 per
+  10 s vs the < 1 per 10 s budget).
+- Partial alpha works too: the user saw the video through the alpha-128 red band.
+
+### Panel clock and a 60 Hz mode (2026-12-10 21:38)
+
+- **Cause** (`clk_summary`, run by the user as root): `disp1` (54200000.dc) is fed by **pll_p =
+  408 MHz**; pll_d (925 MHz) and pll_d2 are unused/off. The DC divides in half steps
+  (`div = 2 * 408 / pclk - 2`, rounded down), so 71.98 MHz is impossible: 408 / 5.5 = 74.1818 MHz
+  -> 74.1818 M / (1542 x 778) = 61.835 Hz; the next step, 408 / 6 = 68 MHz, would be 56.7 Hz.
+- **Fix without kernel changes: a custom mode** with more blanking at the same clock.
+  `vdec --kms over --mode 1567,789,74181` (htotal 1567 = +25 px back porch, vtotal 789 = +11
+  lines, syncs unchanged; nominal 60.00003 Hz). The clock must be requested **just below**
+  74.1818 MHz (74181 kHz): at 74182 the divider rounds to 5.0 = 81.6 MHz.
+  Other exact fits: 1495 x 827, 1577 x 784; at 68 MHz 1453 x 780 (59.9997 Hz, less hblank).
+- Measured from the page-flip timestamps (CLOCK_MONOTONIC):
+
+  | run | refresh | repeated vblanks | process CPU |
+  |---|---|---|---|
+  | native mode | **61.819 Hz** | 1 / 721 | 1.02 ms/frame |
+  | 1567 x 789 @ 74181 kHz | **59.9905 Hz** | 1 / 1441 | 1.20 ms/frame |
+
+  Both are ~160-250 ppm below the calculated rate: the Surface's 12 MHz crystal runs slow against
+  the NTP-disciplined monotonic clock. Against an exact 60 Hz source: one dropped frame per
+  ~105 s, within budget; trimmable (aim the nominal rate ~+160 ppm high) but crystal drift with
+  temperature remains, so annex needs a rule for occasional skip/repeat anyway (PLAN 8).
+- rtshell must set this mode itself (PLAN 4.5): it uses the connector's preferred mode today,
+  so the whole session would run at 60 Hz. Also good for rtshell's own animations.
+
+### rtshell with annex support (2026-12-10 ~22:00, surface-rt session)
+
+Coded in `~/Desktop/surface-rt/shell` (DESKTOP-SHELL.md "annex support", state block); running on the Surface as
+`~/rtshell/rtshell-annex` behind a one-shot wrapper. Test client `filesrc ! h264parse ! v4l2slh264dec !
+waylandsink fullscreen=true`, clip `x4-main-cavlc-ir`:
+- **60 Hz**: panel 59.996 Hz under rtshell (`vdec-kms --vblanks 600`: 599 in 9.984 s), was 61.83.
+- **YU12 on plane 76 as an underlay works** (rtshell log `video elements=1 on_plane=1`; modetest: 67 zpos 1,
+  76 zpos 0). rtshell 0.9 ms CPU per video frame. The Control Center draws above the video after a Smithay fix
+  (d09642c drew underlay hole punches in front of every primary element).
+- waylandsink binds linux-dmabuf **v3**: it only sees formats from main-device sampling tranches, so rtshell
+  also lists YU12 there for v3. annex's client can use v4 feedback (YU12 in a scanout tranche).
+- GStreamer through waylandsink: 37-48 fps average (vs 55.7 into a fake sink): `v4l2slh264dec`'s MMAP path, as
+  in M0.2. Touching the screen: no effect on fps.
+- **Rule for annex's client**: while another app or Home is in front, rtshell sends **no frame callbacks**. A
+  client that blocks on them falls behind its clock; waylandsink then drops nearly every frame for QoS (1-3 fps
+  until restarted). annex must not block on frame callbacks for decoding, and on return show the newest frame
+  (drop the backlog), never play it.
+- **Control Center over the video (2026-12-10 ~22:30-23:00)**: the panel itself is smooth (user: "super smooth";
+  37-51 UI-changing frames per open/close, 0-1 late, every flip within 17 ms; the old "33 late" were
+  commit-only frames from the ~30-45 fps video). The **video** lags while the panel animates. Measured:
+  rtshell answers every commit with `wl_callback.done` in 2-4 ms (WAYLAND_DEBUG trace) and drops no video
+  frame (`video=58/58`), CPU 1.4 GHz / EMC 750 MHz throughout, gst CPU unchanged, pinning gst to cores 2-3
+  made it worse. Cause: while the panel animates rtshell always waits for a vblank, so a video commit is
+  latched at the next vblank and its callback comes after that render (up to ~20 ms); waylandsink drops any
+  buffer that arrives while its callback is pending, so every second frame is lost. With `sync=true` QoS
+  amplifies that to 6-20 fps bursts (8 s of open/close loop: ~10 fps vs 44-45 without). With
+  `waylandsink sync=false`: 59 fps without the panel, 32-33 fps during the loop, no collapse (user: "looked
+  very good"). Pure decode (`fakesink sync=false`, 720 frames) 16.7 s idle vs 17.9 s with the panel animating.
+- **Rule for annex's client (pacing)**: keep the newest decoded frame and commit it when the frame callback
+  arrives (mailbox); never drop the newest frame because a callback is pending, and don't let decoding wait on
+  callbacks. Then a commit made right after a callback is latched at the next vblank: 60 fps even while
+  rtshell animates.
+- User check 2026-12-10 ~23:10: Chromium fullscreen and the desktop look fine with the underlay build.
+- Open: rotation (`rotate-method`) not tested yet (postponed by the user).
+
+### vdec spike: own stateless decoder (`scratch/m0/vdec`, Rust + nix, 2026-12-10)
+
+Minimal Annex B parser (SPS/PPS, slice header up to POC) + V4L2 request API, one request per
+frame, sequential (no pipelining). tegra_vde needs only SPS/PPS fields, `frame_num`, `nal_ref_idc`,
+I/P flag and DPB entries (reference timestamps); the hardware parses slices itself. NVENC clips:
+poc_type 2, max_num_ref_frames 3, one slice per frame, max AU 44.8 kB. Capture format from the
+driver: 1376x768 YM12, bytesperline **1376/688/688**, sizeimage 1056768/264192/264192. The driver
+forces the bitstream buffer to **>= 2 MiB** (`max(..., SZ_2M)`), and vb2 rejects a smaller DMABUF.
+
+**Bit-exact**: the first 30 decoded frames (cropped 1366x768 I420) md5 = FFmpeg's
+(`3d7695ac...`), with MMAP buffers and with DMABUF buffers.
+
+Clip `x4-main-cavlc-ir` (720 frames), as fast as possible, two runs each (consistent within ~5 %):
+
+| capture | bitstream | fps | process sys ms/frame | system busy ms/frame | decode latency p50 / p99 / max |
+|---|---|---|---|---|---|
+| MMAP | MMAP | 59.4 | 5.9 | **9.3** | 16.6 / 24 / 31 ms |
+| DMABUF (tegra GEM) | MMAP | 85 | 3.9 | 4.6 | 11.8 / 17.4 / 26 ms |
+| MMAP | DMABUF (tegra GEM, 2 MiB, WC) | 72 | 3.0 | 6.5 | 13.5 / 21.8 / 28 ms |
+| **DMABUF** | **DMABUF** | **116** | **0.47** | **0.8** | **8.1 / 13.5 / 29 ms** |
+
+- Paced at 60 Hz (1440 frames, both DMABUF): process 0.91 ms/frame (user 0.06 + sys 0.85); system
+  busy 2.53 ms/frame vs an idle baseline of 1.80, so **decode adds ~0.7-0.9 ms/frame (~5 % of one
+  core)**, against the 25 % budget. MMAP/MMAP paced: 9.25 ms/frame (55 %). **Theory confirmed:
+  the 9 ms was cache maintenance on both queues** (capture ~4.5 ms, 2 MiB bitstream ~3 ms).
+- So annex allocates **all** V4L2 buffers as tegra GEM dmabufs (render node, no root), writes the
+  bitstream through a write-combined mmap, and gives the same capture dmabufs to Wayland.
+- Decode latency (queue -> DQBUF) p50 ~8 ms with nothing pipelined; occasional ~28 ms maxima in
+  every mode (not looked into).
+- Idle Surface baseline 10.8 % of one core: mostly `irq/120-hid-over-i2c` + `irq/73-7000c000.i2c`
+  (~70 interrupts/s each with nobody touching the screen). A surface-rt matter; costs battery.
+
+### Tooling notes
+
+- muzzle hides `~/Desktop` from cargo and drops `CARGO_TARGET_*_LINKER`/`CC_*` env vars, so
+  `build/shell/build.sh` can't cross-build from the annex repo. `scratch/m0/vdec/xbuild/` holds a
+  copy of `armv7-cc` + a 4 MB minimal sysroot (crt, glibc, libgcc), and `.cargo/config.toml` names
+  it. Build: `cd scratch/m0/vdec && cargo build --release --target armv7-unknown-linux-gnueabihf`;
+  binary deployed to `~/annex-m0/vdec` on the Surface.
+- M0.1 suspect: NetworkManager sets `bgscan simple:30:-70:86400` (scan every 30 s below -70 dBm,
+  daily above). The bursts come ~every 30 s, while the signal is -47 dBm, so it shouldn't fire, but
+  it is cheap to rule out (disable bgscan for the "Annex" connection and repeat the 60 s run).
+
+## Not checked yet / plan for the next session
+
+1. **M0.3 rest: the display path.**
+   a. Done 2026-12-10 21:26 (plane test run 2): modetest can't settle it (atomic mode never sets
+      the primary); folded into b.
+   b. Done 2026-12-10 21:33-21:38 (see "vdec + KMS" and "Panel clock"): full-screen YU12 on 76,
+      underlay with per-pixel alpha (0/128/255), 0-1 repeated vblanks per 720, 1.2 ms/frame;
+      panel at 61.83 Hz fixed by the custom mode 1567x789 @ 74181 kHz (59.9905 Hz measured).
+      Decided (PLAN 4.5.1, 4.5.5): underlay, and rtshell sets the 60 Hz mode.
+   c. The rtshell change: **designed and agreed 2026-12-10** (PLAN 4.5.1 + 4.5.5; full design in
+      `~/Desktop/surface-rt/DESKTOP-SHELL.md` section "annex support", 3 Decisions rows, Log line).
+      Not coded: rtshell can't be built from an annex session (muzzle hides `~/Desktop`; its
+      Cargo.toml uses `sources/smithay` by path). **Code it in a session started in
+      `~/Desktop/surface-rt`** (build `build/shell/build.sh shell --release`, deploy
+      `build/shell/deploy.sh` to `~/rtshell/rtshell`, no root; `rm ~/rtshell/rtshell` goes back to
+      the /usr/bin package). Smithay d09642c facts it relies on: underlay = plane zpos below the
+      primary's, read once at `DrmDevice::planes()`; needs an opaque element and an alpha primary
+      (rtshell's swapchain ARGB8888 first); `WaylandSurfaceRenderElement::from_state` returns None
+      without a GL texture; `import_surface` is retried in `from_surface` every frame.
+      Then 1d: rotation with `set_buffer_transform` = output transform (waylandsink `rotate-method`).
+      **Coded 2026-12-10 ~22:00** (see "rtshell with annex support"): 60 Hz, underlay, YU12 import work;
+      open: Control Center lag over the video, rotation.
+      **2026-12-10 ~23:00**: the lag is the video's, not the panel's: waylandsink's pacing (see the
+      pacing rule under "rtshell with annex support"); nothing to change in rtshell. Open: rotation.
+2. **M0.1 rest**: a 10-minute PC -> Surface run to get the burst rate; power save on vs off;
+   2.4 GHz ("IoT - Trusted") comparison (the user switches networks; SSH drops meanwhile). The
+   user checks the U7 Lite's UniFi settings for background/off-channel scanning.
+3. Then decide PLAN 4.4 option (a) GStreamer vs (b) own Rust decoder, and the loss strategy
+   (PLAN 8). Evidence for (b) from M0.3: `vdec` (~600 lines, nix only) is bit-exact and, with tegra
+   GEM dmabufs on both queues, costs ~0.9 ms CPU/frame; GStreamer's `v4l2slh264dec` allocates its
+   own MMAP buffers (consistent with the ~9 ms/frame in M0.2), so (a) would need a patched element.
+
+On the Surface: test clips in `/tmp` (tmpfs, gone after reboot): `clip-*.h264`, `x4-*.h264`.
+
+## Open
+
+- Edge gestures while annex is in front (PLAN 4.5.2): asked the user 2026-12-10.
+- M1 needs: one LAN-only nftables rule for annexd's TCP port and an OpenSnitch rule
+  (arch-config); not done yet.
+- Wi-Fi power save without root.
