@@ -1,6 +1,6 @@
 # Next session
 
-Updated 2026-12-11 late evening: **NACK + retransmit built and measured (uncommitted)**: at 0.5 % random loss
+Updated 2026-12-11 late evening: **NACK + retransmit built and measured (committed as `a98676e`)**: at 0.5 % random loss
 60.0 fps, 0 frames lost, 0 keyframe requests (M1: 12-31 fps); see "NACK" below. Next: M3.
 
 Before that, 2026-12-11 evening: **M2 done** (committed as `1d393ef`). Noise XX with a pairing commitment, 4-digit code +
@@ -14,8 +14,8 @@ desk (see "M2" below). M1 done the same day.
 2. ~~M2~~ done 2026-12-11 (under "M2"), committed (`1d393ef`). Needs the arch-config changes
    applied by the user before a device on the LAN can connect (nftables TCP 47801; OpenSnitch is inactive on the
    PC today, so its rule only matters if it is turned on).
-3. ~~Loss: NACK + retransmit~~ done 2026-12-11 (under "NACK", design in PLAN 4.2); **not committed** (the
-   user decides). Real Wi-Fi bursts get measured with the Surface in M3.
+3. ~~Loss: NACK + retransmit~~ done 2026-12-11 (under "NACK", design in PLAN 4.2); committed as `a98676e`.
+   Real Wi-Fi bursts get measured with the Surface in M3.
 4. Then M3 (Surface app; decoder option (b) decided). Rotation (set explicitly at start) with M3/rotation work.
 
 Decided 2026-12-11 (user: "do what you recommend"): loss = NACK + retransmit; PC RSS budget < 300 MB while
