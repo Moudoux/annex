@@ -1,17 +1,22 @@
 //! The TCP control channel (`TCP_NODELAY`).
 //!
-//! Framing: `u16` little-endian body length, then the body. From M2 each body is one Noise
-//! transport message. A body starts with a type byte; fields follow at fixed offsets.
+//! Framing: `u16` little-endian body length, then the body. The first three bodies are the
+//! Noise handshake messages ([`crate::noise`]); every later body is one Noise transport
+//! message whose plaintext starts with a type byte, fields following at fixed offsets.
 
 use crate::Error;
-use crate::bytes::Reader;
+use crate::bytes::{Reader, put_str};
 
-/// Largest body accepted. Control messages are small; touch frames (M2) stay well below.
+/// Largest body accepted. Control messages are small; a full touch frame is 70 B.
 pub const MAX_BODY: usize = 1024;
 /// Either side drops the session after this long without receiving anything.
 pub const TIMEOUT_US: u64 = 3_000_000;
 /// The viewer pings this often, so the PC always hears from it.
 pub const PING_INTERVAL_US: u64 = 1_000_000;
+/// Longest device name in `Hello`.
+pub const MAX_NAME: usize = 63;
+/// Most touch contacts in one frame (PLAN 4.3).
+pub const MAX_CONTACTS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -23,12 +28,54 @@ pub enum ByeReason {
     Version = 2,
     /// Capture or encoding failed on the PC.
     Failed = 3,
+    /// Pairing was rejected on the PC or timed out; the PC ignores this key until it
+    /// restarts.
+    Rejected = 4,
 }
 
+/// What happened to one touch contact in a frame (as `wl_touch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Phase {
+    Down = 0,
+    Motion = 1,
+    Up = 2,
+    /// The touch was taken away (e.g. by a compositor gesture): lift without effect.
+    Cancel = 3,
+}
+
+/// One contact in a touch frame. Positions are normalised to the viewer's surface in its
+/// current orientation: 0 = left/top edge, 65535 = right/bottom edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contact {
+    pub id: u8,
+    pub phase: Phase,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Contact {
+    /// Normalise a position in a `width` x `height` surface (clamped to it).
+    pub fn normalise(pos: f64, size: f64) -> u16 {
+        if size <= 0.0 {
+            return 0;
+        }
+        ((pos / size).clamp(0.0, 1.0) * 65535.0).round() as u16
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Viewer -> PC, first message: where to send video.
-    Hello { version: u8, udp_port: u16 },
+    /// Viewer -> PC, first message after the handshake: where to send video, and a name for
+    /// the pairing notification.
+    Hello {
+        version: u8,
+        udp_port: u16,
+        name: String,
+    },
+    /// PC -> viewer: the viewer's key is new; the PC asks the user (up to 60 s). The viewer
+    /// shows the pairing code meanwhile and keeps pinging.
+    PairPending,
     /// PC -> viewer: the stream is starting; video datagrams carry `session`.
     Welcome {
         session: u32,
@@ -43,6 +90,8 @@ pub enum Message {
     Pong { t_us: u64, pc_us: u64 },
     /// Either side, before closing.
     Bye { reason: ByeReason },
+    /// Viewer -> PC: one touch frame (every contact that changed). `t_us` = viewer clock.
+    Touch { t_us: u64, contacts: Vec<Contact> },
 }
 
 const HELLO: u8 = 1;
@@ -51,16 +100,24 @@ const KEYFRAME_REQUEST: u8 = 3;
 const PING: u8 = 4;
 const PONG: u8 = 5;
 const BYE: u8 = 6;
+const PAIR_PENDING: u8 = 7;
+const TOUCH: u8 = 8;
 
 impl Message {
-    /// Append the body (no length prefix).
+    /// Append the body (no length prefix, not encrypted).
     pub fn encode_body(&self, out: &mut Vec<u8>) {
-        match *self {
-            Message::Hello { version, udp_port } => {
+        match self {
+            Message::Hello {
+                version,
+                udp_port,
+                name,
+            } => {
                 out.push(HELLO);
-                out.push(version);
+                out.push(*version);
                 out.extend_from_slice(&udp_port.to_le_bytes());
+                put_str(out, name, MAX_NAME);
             }
+            Message::PairPending => out.push(PAIR_PENDING),
             Message::Welcome {
                 session,
                 width,
@@ -87,18 +144,21 @@ impl Message {
             }
             Message::Bye { reason } => {
                 out.push(BYE);
-                out.push(reason as u8);
+                out.push(*reason as u8);
+            }
+            Message::Touch { t_us, contacts } => {
+                out.push(TOUCH);
+                out.extend_from_slice(&t_us.to_le_bytes());
+                let n = contacts.len().min(MAX_CONTACTS);
+                out.push(n as u8);
+                for c in &contacts[..n] {
+                    out.push(c.id);
+                    out.push(c.phase as u8);
+                    out.extend_from_slice(&c.x.to_le_bytes());
+                    out.extend_from_slice(&c.y.to_le_bytes());
+                }
             }
         }
-    }
-
-    /// Length prefix and body, ready to write to the socket.
-    pub fn to_frame(&self) -> Vec<u8> {
-        let mut out = vec![0, 0];
-        self.encode_body(&mut out);
-        let len = (out.len() - 2) as u16;
-        out[..2].copy_from_slice(&len.to_le_bytes());
-        out
     }
 
     pub fn decode_body(body: &[u8]) -> Result<Self, Error> {
@@ -107,7 +167,9 @@ impl Message {
             HELLO => Message::Hello {
                 version: r.u8()?,
                 udp_port: r.u16()?,
+                name: r.str(MAX_NAME, "name")?,
             },
+            PAIR_PENDING => Message::PairPending,
             WELCOME => Message::Welcome {
                 session: r.u32()?,
                 width: r.u16()?,
@@ -134,9 +196,35 @@ impl Message {
                     1 => ByeReason::Busy,
                     2 => ByeReason::Version,
                     3 => ByeReason::Failed,
+                    4 => ByeReason::Rejected,
                     _ => return Err(Error::Invalid("bye reason")),
                 };
                 Message::Bye { reason }
+            }
+            TOUCH => {
+                let t_us = r.u64()?;
+                let n = r.u8()? as usize;
+                if n == 0 || n > MAX_CONTACTS {
+                    return Err(Error::Invalid("touch contact count"));
+                }
+                let mut contacts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = r.u8()?;
+                    let phase = match r.u8()? {
+                        0 => Phase::Down,
+                        1 => Phase::Motion,
+                        2 => Phase::Up,
+                        3 => Phase::Cancel,
+                        _ => return Err(Error::Invalid("touch phase")),
+                    };
+                    contacts.push(Contact {
+                        id,
+                        phase,
+                        x: r.u16()?,
+                        y: r.u16()?,
+                    });
+                }
+                Message::Touch { t_us, contacts }
             }
             t => return Err(Error::Kind(t)),
         };
@@ -161,54 +249,72 @@ pub fn body_len(prefix: [u8; 2]) -> Result<usize, Error> {
 mod tests {
     use super::*;
 
-    const ALL: [Message; 8] = [
-        Message::Hello {
-            version: 1,
-            udp_port: 50_123,
-        },
-        Message::Welcome {
-            session: 0xabcd_0123,
-            width: 1366,
-            height: 768,
-        },
-        Message::KeyframeRequest { last_good: None },
-        Message::KeyframeRequest {
-            last_good: Some(u32::MAX),
-        },
-        Message::Ping { t_us: 1 << 40 },
-        Message::Pong {
-            t_us: 7,
-            pc_us: u64::MAX,
-        },
-        Message::Bye {
-            reason: ByeReason::Busy,
-        },
-        Message::Bye {
-            reason: ByeReason::Failed,
-        },
-    ];
+    fn all() -> Vec<Message> {
+        vec![
+            Message::Hello {
+                version: 1,
+                udp_port: 50_123,
+                name: "surface".into(),
+            },
+            Message::PairPending,
+            Message::Welcome {
+                session: 0xabcd_0123,
+                width: 1366,
+                height: 768,
+            },
+            Message::KeyframeRequest { last_good: None },
+            Message::KeyframeRequest {
+                last_good: Some(u32::MAX),
+            },
+            Message::Ping { t_us: 1 << 40 },
+            Message::Pong {
+                t_us: 7,
+                pc_us: u64::MAX,
+            },
+            Message::Bye {
+                reason: ByeReason::Busy,
+            },
+            Message::Bye {
+                reason: ByeReason::Rejected,
+            },
+            Message::Touch {
+                t_us: 3,
+                contacts: (0..MAX_CONTACTS as u8)
+                    .map(|id| Contact {
+                        id,
+                        phase: [Phase::Down, Phase::Motion, Phase::Up, Phase::Cancel]
+                            [id as usize % 4],
+                        x: u16::from(id) * 1000,
+                        y: u16::MAX - u16::from(id),
+                    })
+                    .collect(),
+            },
+        ]
+    }
+
+    fn body(m: &Message) -> Vec<u8> {
+        let mut b = Vec::new();
+        m.encode_body(&mut b);
+        b
+    }
 
     #[test]
     fn round_trip() {
-        for m in ALL {
-            let frame = m.to_frame();
-            let len = body_len([frame[0], frame[1]]).unwrap();
-            assert_eq!(len, frame.len() - 2);
-            assert_eq!(Message::decode_body(&frame[2..]), Ok(m));
+        for m in all() {
+            let b = body(&m);
+            assert!(b.len() <= MAX_BODY - 16);
+            assert_eq!(Message::decode_body(&b), Ok(m));
         }
     }
 
     #[test]
     fn rejects_truncated_trailing_and_unknown() {
-        for m in ALL {
-            let frame = m.to_frame();
-            let body = &frame[2..];
-            assert_eq!(
-                Message::decode_body(&body[..body.len() - 1]),
-                Err(Error::Truncated),
-                "{m:?}"
-            );
-            let mut long = body.to_vec();
+        for m in all() {
+            let b = body(&m);
+            if b.len() > 1 {
+                assert!(Message::decode_body(&b[..b.len() - 1]).is_err(), "{m:?}");
+            }
+            let mut long = b.clone();
             long.push(0);
             assert_eq!(Message::decode_body(&long), Err(Error::Trailing), "{m:?}");
         }
@@ -222,6 +328,39 @@ mod tests {
             Message::decode_body(&[KEYFRAME_REQUEST, 2, 0, 0, 0, 0]),
             Err(Error::Invalid("keyframe request flag"))
         );
+        let mut t = vec![TOUCH];
+        t.extend_from_slice(&0u64.to_le_bytes());
+        t.push(0);
+        assert_eq!(
+            Message::decode_body(&t),
+            Err(Error::Invalid("touch contact count"))
+        );
+        t.pop();
+        t.extend_from_slice(&[1, 0, 9, 0, 0, 0, 0]);
+        assert_eq!(Message::decode_body(&t), Err(Error::Invalid("touch phase")));
+    }
+
+    #[test]
+    fn hello_name_is_cut_on_a_char_boundary() {
+        let m = Message::Hello {
+            version: 2,
+            udp_port: 1,
+            name: "é".repeat(40),
+        };
+        let Message::Hello { name, .. } = Message::decode_body(&body(&m)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(name, "é".repeat(31));
+    }
+
+    #[test]
+    fn normalise_clamps() {
+        assert_eq!(Contact::normalise(0.0, 1366.0), 0);
+        assert_eq!(Contact::normalise(1366.0, 1366.0), 65535);
+        assert_eq!(Contact::normalise(-5.0, 1366.0), 0);
+        assert_eq!(Contact::normalise(2000.0, 1366.0), 65535);
+        assert_eq!(Contact::normalise(683.0, 1366.0), 32768);
+        assert_eq!(Contact::normalise(1.0, 0.0), 0);
     }
 
     #[test]

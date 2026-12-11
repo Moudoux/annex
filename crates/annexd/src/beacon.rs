@@ -4,28 +4,31 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use annex_proto::BEACON_PORT;
-use annex_proto::beacon::{Beacon, FLAG_INSECURE};
+use annex_proto::beacon::Beacon;
 use tokio::net::UdpSocket;
 use tracing::{debug, warn};
 
-/// Announce the control port. With `bind` = loopback (M1) the beacon goes to 127.0.0.1
-/// only; from M2 it is broadcast to the LAN.
-pub async fn run(bind: Ipv4Addr, tcp_port: u16) {
+/// Announce the control port and the static public key. With `bind` = loopback the beacon
+/// goes to 127.0.0.1 only; otherwise it is broadcast to the LAN and also sent to 127.0.0.1:
+/// the PC's firewall drops its own looped-back broadcast (it arrives on the LAN interface),
+/// and a local `annex-view` should still find annexd.
+pub async fn run(bind: Ipv4Addr, tcp_port: u16, public_key: [u8; 32]) {
     let name = nix::unistd::gethostname()
         .ok()
         .and_then(|h| h.into_string().ok())
         .unwrap_or_else(|| "PC".to_owned());
     let beacon = Beacon {
-        flags: FLAG_INSECURE,
+        flags: 0,
         tcp_port,
-        public_key: [0; 32],
+        public_key,
         name,
     }
     .encode();
-    let dest = if bind.is_loopback() {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, BEACON_PORT))
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, BEACON_PORT));
+    let dests: &[SocketAddr] = if bind.is_loopback() {
+        &[local]
     } else {
-        SocketAddr::from((Ipv4Addr::BROADCAST, BEACON_PORT))
+        &[SocketAddr::from((Ipv4Addr::BROADCAST, BEACON_PORT)), local]
     };
     let socket = match UdpSocket::bind((bind, 0)).await {
         Ok(s) => s,
@@ -43,15 +46,17 @@ pub async fn run(bind: Ipv4Addr, tcp_port: u16) {
     let mut failing = false;
     loop {
         tick.tick().await;
-        match socket.send_to(&beacon, dest).await {
-            Ok(_) => failing = false,
-            // Nobody listening on loopback answers with ECONNREFUSED: normal.
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-            Err(e) if !failing => {
-                failing = true;
-                debug!("beacon: {e}");
+        for &dest in dests {
+            match socket.send_to(&beacon, dest).await {
+                Ok(_) => failing = false,
+                // Nobody listening on loopback answers with ECONNREFUSED: normal.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(e) if !failing => {
+                    failing = true;
+                    debug!(%dest, "beacon: {e}");
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
     }
 }

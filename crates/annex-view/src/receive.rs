@@ -1,4 +1,4 @@
-//! The receive thread: UDP -> reassembly -> FFmpeg software decode -> window mailbox.
+//! The receive thread: UDP -> decrypt + replay check -> reassembly -> FFmpeg software decode -> window mailbox.
 //! Also sends pings and keyframe requests, and logs statistics every 5 s.
 
 use std::fs::File;
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use annex_proto::control::{Message, PING_INTERVAL_US};
 use annex_proto::keyframe::Requester;
+use annex_proto::noise::Link;
 use annex_proto::reassembly::{Reassembler, Stats as RStats};
+use annex_proto::replay::ReplayWindow;
 use annex_proto::video::MAX_DATAGRAM;
 use ffmpeg_next::software::scaling;
 use ffmpeg_next::{Packet, codec, decoder, format, frame};
@@ -82,6 +84,10 @@ impl Decoder {
 #[derive(Default)]
 struct Stats {
     keyframe_requests: u64,
+    /// Datagrams that failed authentication or parsing after decryption.
+    unauthenticated: u64,
+    /// Authentic datagrams seen before (replay window).
+    replayed: u64,
     decode_us: Vec<u32>,
     latency_us: Vec<u32>,
     last: RStats,
@@ -91,7 +97,7 @@ impl Stats {
     fn log(&mut self, r: &RStats, secs: f64, rtt_us: Option<u64>) {
         let d = |a: u64, b: u64| a - b;
         info!(
-            "{:.1} fps; packets {} dup {} late {} stale {} invalid {}; frames lost {} skipped {} \
+            "{:.1} fps; packets {} dup {} late {} stale {} invalid {} unauthenticated {} replayed {}; frames lost {} skipped {} \
              keyframes {} requested {}; decode p50 {} p99 {} us; capture->decoded p50 {} p99 {} max {} us; rtt {}",
             d(r.delivered, self.last.delivered) as f64 / secs,
             d(r.packets, self.last.packets),
@@ -99,6 +105,8 @@ impl Stats {
             d(r.late, self.last.late),
             d(r.stale, self.last.stale),
             d(r.invalid, self.last.invalid),
+            self.unauthenticated,
+            self.replayed,
             d(r.lost, self.last.lost),
             d(r.skipped, self.last.skipped),
             d(r.keyframes, self.last.keyframes),
@@ -163,9 +171,11 @@ impl LossSim {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     udp: UdpSocket,
     session: u32,
+    link: Arc<Link>,
     control: Control,
     sink: Option<Sink>,
     dump: Option<PathBuf>,
@@ -177,6 +187,8 @@ pub fn run(
     let mut decoder = Decoder::new()?;
     let mut dump = dump.map(File::create).transpose()?;
     let mut buf = vec![0u8; MAX_DATAGRAM + 64];
+    let mut plain = Vec::with_capacity(MAX_DATAGRAM);
+    let mut replay = ReplayWindow::default();
     let mut picture = Picture::default();
     let mut stats = Stats::default();
     let mut stats_since = Instant::now();
@@ -197,11 +209,14 @@ pub fn run(
         )))?;
         match udp.recv(&mut buf) {
             Ok(_) if loss.now() => {}
-            Ok(n) => {
-                if let Err(e) = reasm.push(&buf[..n], now_us()) {
-                    debug!("bad datagram: {e}");
+            Ok(n) => match link.open_datagram(&buf[..n], &mut plain) {
+                Ok(p) if !replay.accept(p.outer.counter) => stats.replayed += 1,
+                Ok(p) => reasm.push_packet(&p, now_us()),
+                Err(e) => {
+                    stats.unauthenticated += 1;
+                    debug!("dropped datagram: {e}");
                 }
-            }
+            },
             Err(e)
                 if matches!(
                     e.kind(),

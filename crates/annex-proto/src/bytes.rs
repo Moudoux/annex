@@ -54,3 +54,34 @@ impl<'a> Reader<'a> {
         }
     }
 }
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+pub(crate) fn truncate_str(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Append `u8` length + UTF-8 bytes, cut to `max` bytes.
+pub(crate) fn put_str(out: &mut Vec<u8>, s: &str, max: usize) {
+    let s = truncate_str(s, max);
+    out.push(s.len() as u8);
+    out.extend_from_slice(s.as_bytes());
+}
+
+impl Reader<'_> {
+    /// A `u8`-length-prefixed UTF-8 string of at most `max` bytes.
+    pub(crate) fn str(&mut self, max: usize, what: &'static str) -> Result<String, Error> {
+        let len = self.u8()? as usize;
+        if len > max {
+            return Err(Error::Invalid(what));
+        }
+        let s = std::str::from_utf8(self.take(len)?).map_err(|_| Error::Invalid(what))?;
+        Ok(s.to_owned())
+    }
+}

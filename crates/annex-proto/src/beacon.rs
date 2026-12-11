@@ -4,19 +4,18 @@
 //! "ANNX" | version u8 | flags u8 | tcp_port u16 | public_key [u8; 32] | name_len u8 | name
 //! ```
 //!
-//! Not authenticated: it only says where to connect. The Noise handshake (M2) proves the
-//! key. The public key is sent whole (it is public) so no hash is needed for a fingerprint.
+//! Not authenticated: it only says where to connect. The Noise handshake proves the key (a
+//! viewer checks that the key it handshook with is the beacon's). The public key is sent
+//! whole (it is public) so no hash is needed for a fingerprint. No flags are defined yet
+//! (M1's `INSECURE` is gone: everything is encrypted from M2).
 
-use crate::bytes::Reader;
+use crate::bytes::{Reader, put_str};
 use crate::{Error, PROTOCOL_VERSION};
 
 pub const MAGIC: [u8; 4] = *b"ANNX";
 pub const MAX_NAME: usize = 63;
 /// Beacons are sent this often.
 pub const INTERVAL_US: u64 = 1_000_000;
-
-/// The PC has no static key yet and the link is not encrypted (M1, development only).
-pub const FLAG_INSECURE: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beacon {
@@ -29,22 +28,13 @@ pub struct Beacon {
 
 impl Beacon {
     pub fn encode(&self) -> Vec<u8> {
-        let mut name = self.name.as_str();
-        if name.len() > MAX_NAME {
-            let mut end = MAX_NAME;
-            while !name.is_char_boundary(end) {
-                end -= 1;
-            }
-            name = &name[..end];
-        }
-        let mut out = Vec::with_capacity(41 + name.len());
+        let mut out = Vec::with_capacity(41 + MAX_NAME);
         out.extend_from_slice(&MAGIC);
         out.push(PROTOCOL_VERSION);
         out.push(self.flags);
         out.extend_from_slice(&self.tcp_port.to_le_bytes());
         out.extend_from_slice(&self.public_key);
-        out.push(name.len() as u8);
-        out.extend_from_slice(name.as_bytes());
+        put_str(&mut out, &self.name, MAX_NAME);
         out
     }
 
@@ -60,17 +50,13 @@ impl Beacon {
         let flags = r.u8()?;
         let tcp_port = r.u16()?;
         let public_key = r.array()?;
-        let len = r.u8()? as usize;
-        if len > MAX_NAME {
-            return Err(Error::Invalid("name length"));
-        }
-        let name = std::str::from_utf8(r.take(len)?).map_err(|_| Error::Invalid("name"))?;
+        let name = r.str(MAX_NAME, "name")?;
         r.finish()?;
         Ok(Self {
             flags,
             tcp_port,
             public_key,
-            name: name.to_owned(),
+            name,
         })
     }
 }
@@ -81,7 +67,7 @@ mod tests {
 
     fn sample() -> Beacon {
         Beacon {
-            flags: FLAG_INSECURE,
+            flags: 0,
             tcp_port: 47801,
             public_key: [7; 32],
             name: "arch-pc".into(),

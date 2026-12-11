@@ -1,4 +1,5 @@
-//! The sender thread: packetises encoded frames, paces them out over UDP (PLAN 4.2), sends
+//! The sender thread: packetises and encrypts encoded frames, paces them out over UDP
+//! (PLAN 4.2), sends
 //! a keep-alive after 1 s without a frame, and logs stream statistics.
 
 use std::net::UdpSocket;
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use annex_proto::keyframe::Gate;
+use annex_proto::noise::Link;
 use annex_proto::pace::Pacer;
 use annex_proto::video::Packetiser;
 use tracing::{info, warn};
@@ -20,6 +22,7 @@ const STATS_EVERY: Duration = Duration::from_secs(10);
 pub fn run(
     session: u32,
     socket: UdpSocket,
+    link: Arc<Link>,
     frames: Receiver<EncodedFrame>,
     gate: Arc<Mutex<Gate>>,
 ) {
@@ -28,6 +31,7 @@ pub fn run(
     let mut datagrams = Vec::new();
     let mut offsets = Vec::new();
     let mut ka = Vec::new();
+    let mut scratch = Vec::new();
     let mut stats = Stats::new();
     let mut send_errors = 0u64;
 
@@ -46,7 +50,10 @@ pub fn run(
             Ok(f) => f,
             Err(RecvTimeoutError::Timeout) => {
                 pk.keep_alive(now_us(), &mut ka);
-                send(&ka, &mut send_errors);
+                match link.seal_datagram(&mut ka, &mut scratch) {
+                    Ok(()) => send(&ka, &mut send_errors),
+                    Err(e) => warn!("sealing keep-alive: {e}"),
+                }
                 stats.maybe_log(send_errors);
                 continue;
             }
@@ -59,6 +66,15 @@ pub fn run(
                 continue;
             }
         };
+        let t_seal = Instant::now();
+        if let Some(e) = datagrams[..count]
+            .iter_mut()
+            .find_map(|d| link.seal_datagram(d, &mut scratch).err())
+        {
+            warn!("dropping frame: sealing failed: {e}");
+            continue;
+        }
+        stats.seal_us.push(t_seal.elapsed().as_micros() as u32);
         if f.keyframe {
             gate.lock().unwrap().keyframe_sent(frame, now_us());
         }
@@ -103,6 +119,8 @@ struct Stats {
     max_frame: usize,
     max_key: usize,
     encode_us: Vec<u32>,
+    /// Encrypting all datagrams of a frame.
+    seal_us: Vec<u32>,
     send_us: Vec<u32>,
     /// Capture to last datagram sent.
     pc_latency_us: Vec<u32>,
@@ -119,6 +137,7 @@ impl Stats {
             max_frame: 0,
             max_key: 0,
             encode_us: Vec::new(),
+            seal_us: Vec::new(),
             send_us: Vec::new(),
             pc_latency_us: Vec::new(),
         }
@@ -150,7 +169,7 @@ impl Stats {
         if self.frames > 0 {
             info!(
                 "{:.1} fps, {:.2} Mbit/s, {} keyframes (max {} B), max P {} B, {} packets; \
-                 encode p50 {} p99 {} us; send p50 {} p99 {} us; capture->sent p50 {} p99 {} max {} us; \
+                 encode p50 {} p99 {} us; encrypt p50 {} p99 {} us; send p50 {} p99 {} us; capture->sent p50 {} p99 {} max {} us; \
                  {} send errors",
                 self.frames as f64 / secs,
                 self.bytes as f64 * 8.0 / secs / 1e6,
@@ -160,6 +179,8 @@ impl Stats {
                 self.packets,
                 pct(&mut self.encode_us, 50),
                 pct(&mut self.encode_us, 99),
+                pct(&mut self.seal_us, 50),
+                pct(&mut self.seal_us, 99),
                 pct(&mut self.send_us, 50),
                 pct(&mut self.send_us, 99),
                 pct(&mut self.pc_latency_us, 50),

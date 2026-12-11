@@ -6,8 +6,9 @@ fullscreen app on the Surface (launched from rtshell) decodes it in hardware, sh
 60 Hz, and sends multi-touch back, which the PC injects as a real touchscreen on that
 monitor. Pairing is automatic over a LAN broadcast, with one confirmation the first time.
 
-Status: plan agreed in outline 2026-12-10. M0 done 2026-12-10. M1 started 2026-12-11: workspace
-scaffolded, annexd streams to annex-view on loopback (next-session.md has the numbers).
+Status: plan agreed in outline 2026-12-10. M0 done 2026-12-10. M1 done 2026-12-11 (annexd streams to
+annex-view on loopback; next-session.md has the numbers). M2 done 2026-12-11 (pairing, encryption, LAN, touch from annex-view; uncommitted).
+Next: NACK + retransmit, then M3.
 
 ## 1. Hard invariants
 
@@ -51,7 +52,9 @@ Budget (targets; checked in milestone 0 and after each milestone):
 - Bitrate: 8-15 Mbit/s for normal desktop use, capped at 20 Mbit/s. Near 0 when idle
   (KWin sends no frames when nothing changes).
 - Surface CPU: < 25% of one core while streaming. Surface RSS < 30 MB.
-- PC CPU: < 5% of one core. PC RSS < 50 MB.
+- PC CPU: < 5% of one core. PC RSS < 50 MB idle, **< 300 MB while streaming** (changed
+  2026-12-11: the NVIDIA CUDA context alone is ~120 MB; `nvEncodeAPI` directly would save maybe
+  50 MB, not worth it).
 - Frames: 60 Hz, < 1 dropped frame per 10 s on a quiet network.
 
 ## 3. Facts already known (2026-12-10)
@@ -104,18 +107,32 @@ PC (annexd)                                          Surface (annex)
   `"ANNX"`, protocol version, flags, TCP port (47801), the static public key (32 B, whole: it
   is public, so no hash is needed), PC name (<= 63 B). Unauthenticated; the handshake proves
   the key. (decided 2026-12-11)
-- **M1 runs on loopback only** (decided 2026-12-11): without Noise, annexd listens on
-  127.0.0.1 and sends its beacon to 127.0.0.1, so nothing on the LAN can see the screen.
-  M2 moves both to the LAN together with encryption; beacon flag `INSECURE` marks M1.
+- M1 ran on loopback only (no Noise yet). **From M2** (2026-12-11) annexd listens on
+  0.0.0.0:47801 and broadcasts the beacon to 255.255.255.255, plus a copy to 127.0.0.1 (the
+  PC's own firewall drops its looped-back broadcast, so a local annex-view would see nothing).
+  No beacon flags are defined (M1's `INSECURE` is gone).
 - The Surface listens on 47800 and connects to the first beacon whose key it has paired
   with. If none is paired, it shows the PCs it sees (normally one: it picks it).
 - Control channel: TCP, `TCP_NODELAY`, Noise `XX` handshake (x25519, ChaCha20-Poly1305,
   BLAKE2s) with static keys on both sides.
 - First contact (unknown peer key): both sides show the same 4-digit code derived from the
-  handshake hash. The PC sends a KDE notification (org.freedesktop.Notifications with
+  handshake hash. **Commitment** (decided 2026-12-11): in XX the initiator sends its static key last,
+  after seeing the responder's, so a man in the middle could grind its static key (~10^4 tries,
+  milliseconds) until both codes match. So message 1's payload is `BLAKE2s("annex commit" ‖ s_pub ‖ N)`
+  (N = 16 random bytes), message 2's is empty, message 3's is N; the responder checks N and the
+  received static key against the commitment. Payloads have fixed lengths. Each side's code then
+  depends on a value the attacker fixed before seeing the other side's randomness: 1 in 10^4 per
+  attempt. Code = `BLAKE2s("annex code" ‖ h)` (final handshake hash) as u64 mod 10000. Prologue
+  `"annex" ‖ version`. The PC sends a KDE notification (org.freedesktop.Notifications with
   Accept/Reject actions). On Accept both store the peer's public key. Later connections
   with a known key are accepted silently.
 - Keys: PC `~/.local/state/annex/` (key file 0600 + `peers`), Surface the same path.
+  `annex-view` uses `~/.local/state/annex-view/` so it doesn't share annexd's key on the same PC.
+  Directories 0700, files 0600, written by rename. Key material is never logged.
+- PC session order (M2): handshake (3 s) -> busy? `Bye(Busy)` -> `Hello` -> known key: `Welcome`;
+  ignored key: `Bye(Rejected)`; unknown: `PairPending` + notification, pings answered while
+  waiting; Accept stores the key and sends `Welcome`. The viewer stores the PC's key on `Welcome`,
+  prefers beacons with a known key, and checks the handshake's key against the beacon's.
 - Reject or 60 s timeout: the peer is ignored until the daemon restarts.
 
 ### 4.2 Media transport
@@ -140,6 +157,10 @@ PC (annexd)                                          Surface (annex)
     frames. Frame numbers start at 0 each session.
   - M2 nonces: one Noise key per direction for both channels; snow's stateless transport with
     TCP nonces counting from 0 and UDP nonces `2^63 + counter`, so they never collide.
+  - snow's transport can't authenticate associated data, so the outer `kind` is repeated in the
+    first pad byte of the inner header and checked after decryption; the counter is the nonce
+    (authenticated); a changed session only gets the packet dropped. The receiver keeps a
+    sliding replay window over the counter (old datagrams of the same session would decrypt).
 - Keyframe requests (decided 2026-12-11): the viewer asks at once when it needs one (not in
   the first 500 ms of a session: the stream starts with one), then every 500 ms while it
   still needs one (the keyframe may be lost too). The request carries the last decoded frame;
@@ -148,7 +169,10 @@ PC (annexd)                                          Surface (annex)
   fixed fields: Hello (version, UDP port), Welcome (session, 1366, 768), KeyframeRequest,
   Ping/Pong (viewer every 1 s; Pong carries the PC clock for the offset), Bye (reason). Either
   side drops the session after 3 s of silence. One viewer at a time; others get Bye(Busy).
-- Loss: a frame with a missing packet is dropped. The Surface asks for a fresh keyframe on
+- **Loss strategy (decided 2026-12-11, after M2): NACK + retransmit** of missing fragments
+  (the PC keeps the last few frames' datagrams; Wi-Fi RTT is a few ms), with the keyframe
+  re-request as fallback; intra refresh only if bursts still break the budget.
+- Loss (M1 behaviour): a frame with a missing packet is dropped. The Surface asks for a fresh keyframe on
   the control channel (rate-limited to 2/s). Plan B if keyframes are too big for Wi-Fi
   bursts: NVENC intra refresh (whole picture refreshed over ~0.5 s, no big I-frames). It
   depends on what tegra_vde supports, checked in milestone 0: intra refresh decodes fine.
@@ -158,7 +182,10 @@ PC (annexd)                                          Surface (annex)
   Implemented as a rate: groups of ~4 datagrams (4.8 kB) at 150 Mbit/s, so a 70 kB keyframe
   takes ~3.7 ms and a 25 kB frame ~1.3 ms (`ANNEX_PACE_MBPS` to change it while debugging).
 - Touch and control over the TCP channel: small, must not be lost, and a retransmit on a
-  LAN costs a few ms.
+  LAN costs a few ms. `Touch` = one frame of up to 10 contacts (id, down/motion/up/cancel,
+  x/y as u16 over the surface in its current orientation). annexd starts the portal at the
+  first paired session and keeps it; a Down for a contact still down lifts it first; at
+  session end all contacts are lifted. (M2)
 
 ### 4.3 PC daemon (`annexd`)
 
@@ -214,7 +241,8 @@ PC (annexd)                                          Surface (annex)
   decided by milestone 0:
   a. GStreamer `v4l2slh264dec` + appsink (dmabuf) — mature parser, but a big dependency.
   b. Own Rust code: an H.264 SPS/PPS/slice-header parser + V4L2 request ioctls. More work,
-     no GStreamer, full control. Preferred if (a) proves tegra_vde works and the slice
+     no GStreamer, full control. **Decided 2026-12-11: (b)** (`scratch/m0/vdec` is bit-exact at
+     ~0.9 ms/frame; GStreamer's element allocates MMAP buffers). Preferred if (a) proves tegra_vde works and the slice
      parameters stay simple (one slice, no B-frames, CAVLC only: tegra_vde has no CABAC).
 - Presentation: newest complete decoded frame is committed after each `wl_surface.frame`
   callback; older ones are dropped (no queue growth = bounded latency).
@@ -286,6 +314,7 @@ PC (annexd)                                          Surface (annex)
 annex/
   Cargo.toml                 workspace
   crates/annex-proto/        wire format, Noise setup, packetiser (no I/O; unit tested)
+  crates/annex-keys/         key store in ~/.local/state (std only; PC, viewer and Surface; M2)
   crates/annexd/             PC daemon (x86_64)
   crates/annex/              Surface app (armv7; from M3)
   crates/annex-view/         x86 test viewer: FFmpeg software decode, sctk window (M1)
@@ -296,13 +325,14 @@ annex/
 
 ## 6. Dependencies (proposed; ask before adding others)
 
-Shared: `snow` (Noise), `rand_core`/`getrandom`, `thiserror`, `tracing` + `tracing-journald`,
+Shared: `snow` (Noise; chacha20poly1305 + blake2 + curve25519 resolvers only), `rand_core`/`getrandom`, `thiserror`, `tracing` + `tracing-journald`,
 `tracing-subscriber` (stderr logs; added 2026-12-11).
 PC: `ashpd` (portals; tokio), `reis` (libei client, via ashpd), `pipewire` (pipewire-rs),
 `ffmpeg-next` (NVENC via system FFmpeg; features codec + format), `zbus` (notifications; comes
 with ashpd), `tokio`, `wayland-client`/`wayland-scanner` (zkde_screencast), `nix`.
 annex-view (PC test tool): `ffmpeg-next` (+ software-scaling), `smithay-client-toolkit`
-(added 2026-12-11).
+(added 2026-12-11). annexd also `futures-util` (StreamExt for reis/zbus streams; already
+pulled in by ashpd; added 2026-12-11).
 Surface: `smithay-client-toolkit` / `wayland-client`, `nix` (V4L2 ioctls, dmabuf),
 maybe `gstreamer` (option a), no async runtime (a `calloop` or plain poll loop).
 No tokio on the Surface (memory and wakeups).
@@ -360,12 +390,12 @@ user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
   so one frame is skipped or repeated every ~1-2 min. Within budget; annex needs a rule for it
   (skip the oldest when two frames wait, repeat when none) and counts it in `--stats`.
 - Should the Type Cover's keyboard and touchpad also be forwarded? (Not in scope now.)
-- **Cost of a lost frame** (M1, 2026-12-11): with an infinite GOP every loss freezes the
+- ~~**Cost of a lost frame**~~ decided 2026-12-11: NACK + retransmit (4.2). Was (M1, 2026-12-11): with an infinite GOP every loss freezes the
   picture until a keyframe; a lost keyframe (57-73 packets) waits out the 500 ms limit. With
   0.5 % random datagram loss on loopback the viewer showed 12-31 fps. Candidates: NACK +
   retransmit of missing fragments (RTT is ~0.1 ms on loopback, a few ms on Wi-Fi), a shorter
   re-request interval, intra refresh (plan B). Decide with M0.1's burst pattern in mind.
-- **PC RSS budget** (M1, 2026-12-11): annexd is 200-275 MB RSS while streaming, ~120 MB of it
+- ~~**PC RSS budget**~~ decided 2026-12-11: < 300 MB while streaming (section 2). Was (M1, 2026-12-11): annexd is 200-275 MB RSS while streaming, ~120 MB of it
   the NVIDIA driver's CUDA context (`/dev/nvidiactl` 78 MB, libcuda 19 MB, zero-page maps),
   ~35 MB its own heap, 12 MB KWin's shared PipeWire buffers; 25 MB idle, 62 MB after a
   session. The < 50 MB budget can't hold with NVENC through FFmpeg: change the budget, or

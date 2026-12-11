@@ -9,6 +9,9 @@
 //! - [`keyframe`]: how often a viewer asks for a keyframe and when the PC honours it.
 //! - [`control`]: messages on the TCP control channel.
 //! - [`beacon`]: the discovery broadcast.
+//! - [`noise`]: the Noise XX handshake with the pairing commitment and code, and the
+//!   encryption of both channels.
+//! - [`replay`]: replay protection for datagrams.
 //!
 //! All integers are little-endian; layouts are fixed and written by hand (see PLAN.md 4.2).
 #![forbid(unsafe_code)]
@@ -17,12 +20,14 @@ pub mod beacon;
 mod bytes;
 pub mod control;
 pub mod keyframe;
+pub mod noise;
 pub mod pace;
 pub mod reassembly;
+pub mod replay;
 pub mod video;
 
 /// Version carried in the beacon, the video header and `Hello`. Bump on any wire change.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 /// UDP port the PC broadcasts its beacon to.
 pub const BEACON_PORT: u16 = 47800;
 /// TCP port of annexd's control channel.
@@ -48,6 +53,10 @@ pub enum Error {
     Invalid(&'static str),
     #[error("frame too large: {0} bytes")]
     TooLarge(usize),
+    #[error("handshake or decryption failed")]
+    Crypto,
+    #[error("the peer's static key doesn't match its commitment")]
+    Commitment,
 }
 
 /// Wrapping order of u32 sequence numbers: `true` when `a` comes after `b`.

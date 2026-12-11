@@ -9,12 +9,14 @@ publish.workspace = true
 
 [dependencies]
 annex-proto.workspace = true
+annex-keys.workspace = true
+getrandom = { workspace = true, features = ["std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
 ffmpeg-next = { workspace = true, features = ["codec", "format", "software-scaling"] }
-nix = { workspace = true, features = ["time"] }
+nix = { workspace = true, features = ["time", "hostname"] }
 
 [lints]
 workspace = true

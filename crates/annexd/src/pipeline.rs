@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use annex_proto::keyframe::Gate;
+use annex_proto::noise::Link;
 use annex_proto::{HEIGHT, WIDTH};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -32,7 +33,12 @@ pub struct Pipeline {
 impl Pipeline {
     /// Blocking: creates the output and waits for KWin (~11 ms). `failed` receives a message
     /// if anything stops working later.
-    pub fn start(session: u32, dest: SocketAddr, failed: UnboundedSender<String>) -> Result<Self> {
+    pub fn start(
+        session: u32,
+        dest: SocketAddr,
+        link: Arc<Link>,
+        failed: UnboundedSender<String>,
+    ) -> Result<Self> {
         // Open NVENC first: if it fails, no monitor appears and disappears.
         let encoder = Encoder::new(WIDTH, HEIGHT)?;
         let test_source = std::env::var("ANNEX_TEST_SOURCE").ok();
@@ -58,7 +64,7 @@ impl Pipeline {
         let g = gate.clone();
         let sender = std::thread::Builder::new()
             .name("sender".into())
-            .spawn(move || sender::run(session, socket, rx, g))?;
+            .spawn(move || sender::run(session, socket, link, rx, g))?;
 
         let force_key = Arc::new(AtomicBool::new(false));
         let on_error = move |e| {

@@ -9,6 +9,11 @@ publish.workspace = true
 
 [dependencies]
 annex-proto.workspace = true
+annex-keys.workspace = true
+ashpd.workspace = true
+reis.workspace = true
+zbus.workspace = true
+futures-util.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync", "signal", "io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

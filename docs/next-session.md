@@ -1,31 +1,25 @@
 # Next session
 
-Updated 2026-12-11: **M1 mostly done.** Workspace scaffolded; `annexd` streams KWin's virtual output (or a test
-clip) through NVENC over UDP to `annex-view` on loopback at 60 fps, with keyframe recovery. Left in M1: see the
-real desktop through `annex-view`'s window (the session was locked while building, see "M1" below). Next: M2.
+Updated 2026-12-11 evening: **M2 done (uncommitted).** Noise XX with a pairing commitment, 4-digit code +
+KDE notification Accept/Reject, keys in `~/.local/state/annex{,-view}/`, both channels encrypted, annexd on the LAN
+with a broadcast beacon, touch from `annex-view` injected through the portal + libei. Tested with the user at the
+desk (see "M2" below). M1 done the same day. Next: NACK + retransmit (decided), then M3.
 
 ## Start here (next session)
 
-1. **Finish M1 with the user at the desk** (session unlocked): `just daemon`, then `just view` (window). Drag a
-   window or play a video on the "annex" monitor (KDE places it right of the others; KScreen remembers it as
-   `Virtual-annex`). Check: picture correct, cursor embedded, `window: 60 fps shown` while something moves,
-   annexd stats (`capture->sent`) and viewer stats (`capture->decoded`, `capture->commit`). Then the motion
-   script: `scratch/m1/motion.sh 20` (ffplay pattern fullscreen on the output; `--headless` for numbers).
-2. The user applies the arch-config changes (uncommitted there, see "arch-config" below); needed from M2, when
-   annexd listens on the LAN.
-3. **M2**: Noise XX (snow stateless transport, nonces as in PLAN 4.2), static keys in `~/.local/state/annex/`
-   (secrets: never print), 4-digit code + KDE notification Accept/Reject, then LAN binding and broadcast beacon;
-   libei touch from `annex-view` (mouse as touch) through the portal (restore token as in M0.5).
-4. Then M3 (Surface app).
+1. ~~Finish M1 at the desk~~ done 2026-12-11 (numbers under "M1").
+2. ~~M2~~ done 2026-12-11 (under "M2"); **not committed** (the user decides). Needs the arch-config changes
+   applied by the user before a device on the LAN can connect (nftables TCP 47801; OpenSnitch is inactive on the
+   PC today, so its rule only matters if it is turned on).
+3. **Loss: NACK + retransmit** (decided 2026-12-11, PLAN 4.2): annexd keeps the last few frames' sealed
+   datagrams; the viewer asks for missing fragments by index on the control channel (or a small UDP NACK) as
+   soon as a gap shows; keyframe request stays the fallback. Design in annex-proto (pure), test with
+   `ANNEX_DROP_PCT` (M1 baseline at 0.5 %: 12-31 fps).
+4. Then M3 (Surface app; decoder option (b) decided). Rotation (set explicitly at start) with M3/rotation work.
 
-Decisions waiting for the user (none blocks M2):
-- PLAN 8 **cost of a lost frame**: freeze until a keyframe; numbers below. Options: NACK + retransmit, shorter
-  re-request, intra refresh. Needed before M3/M4 tuning.
-- PLAN 8 **PC RSS budget**: 200-275 MB while streaming, mostly the NVIDIA driver; the 50 MB budget can't hold
-  with NVENC through FFmpeg.
-- PLAN 4.4 decoder: (a) GStreamer vs (b) own Rust (`scratch/m0/vdec`: bit-exact, ~0.9 ms/frame with GEM
-  dmabufs on both queues). Evidence favours (b); decide with the user before M3.
-- PLAN 4.5.2 edge gestures while annex is in front: the user's decision, before M3.
+Decided 2026-12-11 (user: "do what you recommend"): loss = NACK + retransmit; PC RSS budget < 300 MB while
+streaming; decoder (b) own Rust. Still open (the user's call):
+- PLAN 4.5.2 edge gestures while annex is in front: before M3.
 - Public GitHub repo (`Moudoux/annex`, MIT) or private, and CI: not decided. No remote, no CI yet. If public,
   set `git config user.email` to the noreply address before the first commit.
 
@@ -53,7 +47,60 @@ Other open items:
   annexd (`/usr/bin` and dev builds) and annex-view (dev builds) to 127.0.0.1, 192.168.1.x and
   255.255.255.255; `arch/security.task` comment updated. `nft -c` needs root: the user checks it.
 
+## M2 (2026-12-11, evening, user at the desk)
+
+Design: PLAN 4.1/4.2 (commitment against code grinding, session order, AD-authenticated datagram header, replay
+window). Code: `annex-proto` `noise.rs` (handshake state machines, code, control sealer/opener, datagram
+seal/open), `replay.rs`; new crate `annex-keys` (std only, armv7 ok); annexd `session.rs` (reader task so
+waits are cancel-safe), `notify.rs` (zbus), `input.rs` (ashpd + reis on its own thread: their futures aren't
+Send); annex-view pairing, `Frames` (buffered reader keeping partial input across timeouts), mouse as touch,
+`--drag`. `just check` green: 54 tests (annex-proto 48, annex-keys 5, annexd 1). PROTOCOL_VERSION 2.
+
+- **Pairing**: first contact showed the same code on both sides (5941), KDE notification with Accept/Reject;
+  Accept -> stored on both sides (`key`, `peers` 0600; the PC also `remote-desktop-token`), streaming 12 s after
+  the notification appeared (the user's reaction). Next connections: silent ("paired viewer"). **Reject** (code
+  6670): the viewer got `Bye(Rejected)` 6 s later; a retry with the same key is refused at once without a
+  notification. **Timeout** (code 1703, the user clicked after 60 s): "pairing timed out", key ignored. Not
+  confirmed: that the notification disappears by itself at the timeout (annexd calls CloseNotification).
+- **Touch**: portal prompt allowed once (token stored), then "touch input ready in 2.4 s" (prompt included),
+  KWin's "annexd eis absolute device" with the `Virtual-annex` region, resumed. Taps from the viewer window work.
+  **Mouse drags in the viewer don't move windows on the PC**, while the viewer sends Down, 51 Motion, Up
+  correctly (trace log): KWin doesn't start a touch move while the physical mouse button is held (on annex-view
+  on DP-3). **Scripted drags** (`--drag`, no mouse) move a Konsole title bar exactly: (-150, +80) -> moved by
+  (-149.9, +79.9); with no hold and 7 ms steps (like a fast finger) also exact. So touch is fine; the held-mouse
+  case only limits annex-view as a test tool (the Surface sends real touch).
+- **Encrypted stream** (`scratch/m1/motion.sh 20 --headless`, testsrc2, loopback): **60.0 fps** x3, 0 lost, 0
+  unauthenticated/replayed; capture->decoded p50 4.66-4.85 ms, p99 5.35-5.65 ms (unencrypted 4.85-4.87 /
+  5.44-5.58: no measurable cost); encrypt (all datagrams of a frame, ChaCha20-Poly1305) p50 64 us, p99 76-90 us
+  at 13.6 Mbit/s; capture->sent p50 2.92 ms. Surface decrypt cost: measure in M3 (A9 without a NEON chacha
+  backend; ~1.7 MB/s to decrypt).
+- **LAN**: annexd listens on 0.0.0.0:47801 and broadcasts the beacon (real public key, no flags) to
+  255.255.255.255 **and** 127.0.0.1: the PC's nftables input chain (policy drop, `iif lo` accepted) drops its
+  own looped-back broadcast, which arrives on enp6s0, so a local annex-view saw nothing until the loopback copy.
+  Local discovery and silent reconnect checked; a LAN device needs the arch-config nftables rule applied.
+- Gotchas found: ashpd 0.14's `remote_desktop` feature doesn't build without `screencast`; ashpd 0.14 uses
+  zbus 6 (`zbus::Variant`, no `gen_blocking`).
+- Logs: `scratch/m2/` (annexd*.log, view*.log).
+
 ## M1 (2026-12-11)
+
+**Real desktop, user at the desk (2026-12-11 17:38, session unlocked).** `annexd` + windowed `annex-view`: user
+confirmed the picture is correct and the **cursor is embedded**. Virtual output created in 11.6 ms. Dragging
+windows by hand: 2-30 fps (KWin sends frames only on damage), 0 lost; capture->decoded p50 3.2-4.9 ms, p99
+5.7-9.3 ms; capture->commit (window) p50 3.4-5.1 ms, p99 5.9-9.6 ms; rtt 60-90 us; largest P-frame 77 kB.
+`scratch/m1/motion.sh 20 --headless` (ffplay `testsrc2` 60 fps fullscreen on `Virtual-annex`), 3 full 5 s windows:
+
+| | p50 | p99 | max |
+|---|---|---|---|
+| encode | 1.48 ms | 1.91-1.94 ms | |
+| pace + send | 1.39 ms | 1.66 ms | |
+| capture -> last datagram sent | 2.93 ms | 3.47 ms | 3.8 ms |
+| capture -> decoded | 4.85-4.87 ms | 5.44-5.58 ms | 5.86 ms |
+
+**60.0 fps** (60.0 / 60.2 / 60.0), 0 lost/late/skipped, 13.7 Mbit/s (testsrc2 is busier than the clip), P-frames
+<= 31 kB. capture->decoded is ~2 ms above the clip's 2.9 ms: KWin's capture time is taken earlier than the test
+source's, and frames are bigger (send 1.4 vs 0.6 ms). Logs: `scratch/m1/annexd-desk.log`, `view-desk.log`,
+`view.log`.
 
 Everything on this PC over loopback (`annex-view` on the same machine; capture times are CLOCK_MONOTONIC, so
 latency is measured directly).

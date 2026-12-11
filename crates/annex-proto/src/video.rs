@@ -4,11 +4,11 @@
 //! clear text, 16 B   kind u8 | version u8 | reserved u16 | session u32 | counter u64
 //! inner, 20 B        frame u32 | index u16 | count u16 | flags u8 | pad [u8; 3] | capture_us u64
 //! payload            <= 1200 B: bytes [index * 1200, ...) of the encoded frame
-//! tag, 16 B          Poly1305 (from M2; absent in M1)
+//! tag, 16 B          Poly1305; the clear 16 B are authenticated as associated data
 //! ```
 //!
-//! Only what the receiver needs before decrypting is in clear text; from M2 the inner header
-//! and payload are encrypted together with the per-packet `counter` as nonce, so frame
+//! Only what the receiver needs before decrypting is in clear text; the inner header and
+//! payload are encrypted with `2^63 + counter` as nonce ([`crate::noise::Link`]), so frame
 //! number, index and flags can't be tampered with. Fragment `i` always starts at byte
 //! `i * MAX_PAYLOAD`, so a receiver writes each one straight into place.
 //!
@@ -22,7 +22,7 @@ use crate::{Error, PROTOCOL_VERSION};
 pub const MAX_PAYLOAD: usize = 1200;
 pub const OUTER_LEN: usize = 16;
 pub const INNER_LEN: usize = 20;
-/// Authentication tag added by encryption (M2).
+/// Authentication tag added by encryption.
 pub const TAG_LEN: usize = 16;
 /// Largest datagram: 1252 B, 1280 B with IPv4 + UDP headers, so it never fragments.
 pub const MAX_DATAGRAM: usize = OUTER_LEN + INNER_LEN + MAX_PAYLOAD + TAG_LEN;
@@ -48,11 +48,11 @@ pub struct Outer {
     pub kind: Kind,
     /// Random per connection: packets of an earlier session are dropped.
     pub session: u32,
-    /// Strictly increasing per session; the nonce from M2.
+    /// Strictly increasing per session; the nonce is `2^63 + counter`.
     pub counter: u64,
 }
 
-/// The part of a datagram that is encrypted from M2.
+/// The part of a datagram that is encrypted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inner {
     pub frame: u32,
@@ -107,7 +107,7 @@ pub fn parse_outer(datagram: &[u8]) -> Result<(Outer, &[u8]), Error> {
     ))
 }
 
-/// Parse and validate the inner header and payload (after decryption, from M2).
+/// Parse and validate the inner header and payload (after decryption).
 pub fn parse_inner(kind: Kind, plain: &[u8]) -> Result<(Inner, &[u8]), Error> {
     let mut r = Reader::new(plain);
     let frame = r.u32()?;
@@ -148,7 +148,7 @@ pub fn parse_inner(kind: Kind, plain: &[u8]) -> Result<(Inner, &[u8]), Error> {
     Ok((inner, payload))
 }
 
-/// Parse a clear-text datagram (M1, no encryption).
+/// Parse a datagram before encryption / after decryption (tests; the wire is encrypted).
 pub fn parse(datagram: &[u8]) -> Result<Packet<'_>, Error> {
     let (outer, rest) = parse_outer(datagram)?;
     let (inner, payload) = parse_inner(outer.kind, rest)?;

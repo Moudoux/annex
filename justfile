@@ -13,7 +13,7 @@ check:
 test:
     cargo test --workspace
 
-# PC daemon (M1: loopback only, unencrypted). ANNEX_LOG=debug for more.
+# PC daemon (LAN, Noise-encrypted; new viewers need Accept). ANNEX_LOG=debug for more.
 daemon:
     cargo build --release -p annexd
     target/release/annexd

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/annex-proto", "crates/annexd", "crates/annex-view"]
+members = ["crates/annex-proto", "crates/annex-keys", "crates/annexd", "crates/annex-view"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 annex-proto = { path = "crates/annex-proto" }
+annex-keys = { path = "crates/annex-keys" }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
@@ -24,6 +25,11 @@ wayland-scanner = "0.31"
 pipewire = "0.10"
 ffmpeg-next = { version = "9.1", default-features = false }
 smithay-client-toolkit = "0.21"
+snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] } # remote_desktop needs screencast to build
+reis = { version = "0.7", features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -2,17 +2,23 @@
 //! rtshell (next-session.md): keep only the newest decoded picture (mailbox) and commit it
 //! when the frame callback arrives; never drop the newest because a callback is pending,
 //! and never make decoding wait for callbacks.
+//!
+//! The left mouse button acts as one finger: press, drag and release are sent as touch
+//! contact 0, normalised to the 1366x768 surface (PLAN 4.3).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use annex_proto::control::{Contact, Phase};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop::ping::{Ping, make_ping};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
@@ -23,7 +29,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tracing::info;
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
 use crate::Result;
@@ -40,6 +46,12 @@ pub struct Picture {
 }
 
 type Mailbox = Arc<Mutex<Option<Picture>>>;
+
+/// Receives touch frames made from the mouse.
+pub type TouchFn = Box<dyn FnMut(Vec<Contact>)>;
+
+/// Linux input code of the left mouse button.
+const BTN_LEFT: u32 = 0x110;
 
 /// Hands pictures to the window from another thread.
 pub struct Sink {
@@ -63,6 +75,11 @@ pub struct Display {
 
 struct App {
     registry: RegistryState,
+    seat: SeatState,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// The left button is down: the finger touches.
+    touching: bool,
+    on_touch: TouchFn,
     output: OutputState,
     shm: Shm,
     pool: SlotPool,
@@ -78,7 +95,7 @@ struct App {
 }
 
 impl Display {
-    pub fn new() -> Result<Self> {
+    pub fn new(on_touch: TouchFn) -> Result<Self> {
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init(&conn)?;
         let qh = queue.handle();
@@ -112,6 +129,10 @@ impl Display {
 
         let app = App {
             registry: RegistryState::new(&globals),
+            seat: SeatState::new(&globals, &qh),
+            pointer: None,
+            touching: false,
+            on_touch,
             output: OutputState::new(&globals, &qh),
             shm,
             pool,
@@ -302,6 +323,89 @@ impl WindowHandler for App {
     }
 }
 
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            match self.seat.get_pointer(qh, &seat) {
+                Ok(p) => self.pointer = Some(p),
+                Err(e) => tracing::warn!("pointer: {e}"),
+            }
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl App {
+    fn touch(&mut self, phase: Phase, (x, y): (f64, f64)) {
+        tracing::debug!(?phase, x, y, "mouse as touch");
+        (self.on_touch)(vec![Contact {
+            id: 0,
+            phase,
+            x: Contact::normalise(x, f64::from(annex_proto::WIDTH)),
+            y: Contact::normalise(y, f64::from(annex_proto::HEIGHT)),
+        }]);
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for e in events {
+            tracing::trace!(kind = ?e.kind, pos = ?e.position, "pointer");
+            if &e.surface != self.window.wl_surface() {
+                continue;
+            }
+            match e.kind {
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.touching = true;
+                    self.touch(Phase::Down, e.position);
+                }
+                PointerEventKind::Motion { .. } if self.touching => {
+                    self.touch(Phase::Motion, e.position);
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT && self.touching => {
+                    self.touching = false;
+                    self.touch(Phase::Up, e.position);
+                }
+                PointerEventKind::Leave { .. } if self.touching => {
+                    // The button may come up outside the window: lift the finger here.
+                    self.touching = false;
+                    self.touch(Phase::Up, e.position);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -312,7 +416,7 @@ impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_registry!(App);

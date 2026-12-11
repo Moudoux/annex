@@ -12,10 +12,14 @@ has the current state.
 
 Cargo workspace (PLAN.md section 5):
 - `crates/annex-proto`: wire format (video datagrams, control messages, beacon), packetiser,
-  reassembler, pacing, keyframe policy. No I/O, all unit tested; must stay buildable for armv7.
+  reassembler, pacing, keyframe policy, Noise handshake + pairing code + sealing (`noise.rs`),
+  replay window. No I/O, all unit tested; must stay buildable for armv7.
+- `crates/annex-keys`: key store (`~/.local/state/<app>/`: `key`, `peers`, secrets). std only,
+  armv7 too.
 - `crates/annexd`: PC daemon. `screencast.rs` (zkde virtual output), `capture.rs` (PipeWire,
   encodes in the process callback), `encode.rs` (NVENC settings), `sender.rs` (packetise, pace,
-  keep-alive, stats), `session.rs` (TCP control), `beacon.rs`, `testsrc.rs` (debug source).
+  keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
+  notification), `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
 - `crates/annex`: the Surface app, from M3.
@@ -23,12 +27,13 @@ Cargo workspace (PLAN.md section 5):
 ## Commands
 
 - `just check`: fmt, clippy `-D warnings`, tests (what CI would run). `just test` for tests only.
-- `just daemon` (annexd), `just view [--headless] [--seconds N] [--dump F.h264]` (viewer).
-  M1 is loopback only. `just daemon-clip` streams `scratch/m0/clip.bgr0` at 60 Hz instead of
+- `just daemon` (annexd, LAN), `just view [--headless] [--seconds N] [--dump F.h264]
+  [--drag X,Y,DX,DY[,HOLD,STEP]]` (viewer; left mouse button = touch; `--drag` = scripted touch). `just daemon-clip` streams `scratch/m0/clip.bgr0` at 60 Hz instead of
   KWin (works while the session is locked).
 - Debug env vars: `ANNEX_LOG` (tracing filter), `ANNEX_TEST_SOURCE` (clip path or `pattern`),
   `ANNEX_PACE_MBPS`, `ANNEX_PC=host[:port]` (viewer skips discovery), `ANNEX_DROP_PCT` (viewer
-  drops datagrams).
+  drops datagrams), `ANNEX_STATE_DIR` (key store directory: a viewer with a fresh dir is a new
+  device; never point two programs at the same dir).
 - `scratch/m1/motion.sh SECONDS [view args]`: viewer + an ffplay pattern moved onto
   `Virtual-annex` by a KWin script.
 - Surface builds cross-compile for `armv7-unknown-linux-gnueabihf` the way
@@ -53,8 +58,9 @@ Cargo workspace (PLAN.md section 5):
 
 ## Working rules
 
-- Global rules apply: no sudo, never read secrets (the key files in
-  `~/.local/state/annex/` are secrets: never print them), no commits unless asked in that
+- Global rules apply: no sudo, never read secrets (everything in `~/.local/state/annex/` and
+  `~/.local/state/annex-view/` (keys, peers, the portal restore token) is secret: never print
+  or copy it; test stores under `scratch/` are throwaway), no commits unless asked in that
   request, system changes through arch-config.
 - The Surface: the user powers it on and runs boot/exploit and root scripts. Claude may run
   non-root commands over SSH, including starting/stopping rtshell. Details and facts live in
@@ -81,5 +87,12 @@ Cargo workspace (PLAN.md section 5):
   the session unlocked, or with `ANNEX_TEST_SOURCE`.
 - `annexd` under a terminal inherits `JOURNAL_STREAM`; it logs to the journal only when stderr
   really is that stream (device and inode compared).
+- The PC's nftables input chain drops the PC's own looped-back broadcast (it arrives on enp6s0),
+  hence annexd's extra beacon to 127.0.0.1.
+- KWin won't start a touch window-move while a physical mouse button is held: in annex-view,
+  mouse drags don't move windows (taps work); use `--drag` to test drags.
+- ashpd 0.14: `remote_desktop` needs the `screencast` feature to build; it uses zbus 6.
+- New pairing on the PC: a notification with Accept/Reject (60 s); Reject or timeout ignores
+  that key until annexd restarts.
 - `gst-launch pipewiresrc` needs `target-object=<object.serial>` (from `pw-cli info <id>`) in
   PipeWire 1.6; zkde's `serial` event is not that serial.

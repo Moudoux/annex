@@ -1,14 +1,15 @@
 //! annexd: makes a 1366x768 virtual monitor in KWin, encodes it with NVENC and streams it
 //! to one viewer over UDP. See docs/PLAN.md 4.3.
 //!
-//! M1: no pairing and no encryption yet, so annexd listens and announces itself **on
-//! loopback only** (a viewer on this PC, `annex-view`). M2 moves both to the LAN together
-//! with Noise.
+//! Every connection is a Noise XX handshake; a new viewer key needs Accept on the PC
+//! (notification with the pairing code). Keys live in `~/.local/state/annex/` (secrets).
 
 mod beacon;
 mod capture;
 mod clock;
 mod encode;
+mod input;
+mod notify;
 mod pipeline;
 mod screencast;
 mod sender;
@@ -17,17 +18,18 @@ mod testsrc;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use annex_proto::CONTROL_PORT;
 use tokio::net::TcpListener;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Where annexd listens and announces itself. Loopback until M2 adds encryption.
-const BIND_ADDR: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// Where annexd listens: every interface (the LAN), now that everything is encrypted and
+/// new keys need Accept. The beacon is broadcast to 255.255.255.255. The firewall
+/// (arch-config nftables `lan` chain) admits TCP 47801 from the LAN only.
+const BIND_ADDR: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 fn init_logging() {
     use tracing_subscriber::prelude::*;
@@ -79,14 +81,21 @@ fn run() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
+    let store = annex_keys::Store::open("annex").map_err(|e| format!("key store: {e}"))?;
+    let keys = store
+        .keypair()
+        .map_err(|e| format!("static key in {}: {e}", store.dir().display()))?;
+    let public = *keys.public();
+    let input = input::Input::spawn(store.clone())?;
+    let shared = Arc::new(session::Shared::new(keys, store, input));
+
     let addr = SocketAddr::from((BIND_ADDR, CONTROL_PORT));
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("listen on {addr}: {e}"))?;
-    info!(%addr, "annexd listening (M1: loopback only, unencrypted)");
-    tokio::spawn(beacon::run(BIND_ADDR, CONTROL_PORT));
+    info!(%addr, "annexd listening");
+    tokio::spawn(beacon::run(BIND_ADDR, CONTROL_PORT, public));
 
-    let busy = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -97,19 +106,13 @@ async fn serve() -> Result<()> {
                         continue;
                     }
                 };
-                if busy.swap(true, Ordering::AcqRel) {
-                    info!(%peer, "refused: another viewer is connected");
-                    tokio::spawn(session::refuse_busy(stream));
-                    continue;
-                }
-                let busy = busy.clone();
+                let shared = shared.clone();
                 tokio::spawn(async move {
-                    info!(%peer, "viewer connected");
-                    match session::run(stream, peer).await {
+                    debug!(%peer, "connection");
+                    match session::run(stream, peer, shared).await {
                         Ok(()) => info!(%peer, "viewer disconnected"),
                         Err(e) => warn!(%peer, "session ended: {e}"),
                     }
-                    busy.store(false, Ordering::Release);
                 });
             }
             _ = tokio::signal::ctrl_c() => {
