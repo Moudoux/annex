@@ -48,6 +48,8 @@ annex-view on loopback; next-session.md has the numbers). M2 done 2026-12-11 (pa
 Budget (targets; checked in milestone 0 and after each milestone):
 
 - Glass-to-glass latency (PC frame rendered to Surface photons): < 50 ms median, < 80 ms p99.
+  On the AP's 5 GHz ch 52 / 80 MHz the user accepts ~55-60 ms median for now (2026-12-11): its
+  ~37 ms pauses need a playout delay of ~40-45 ms (4.4); ch 132 / 40 MHz would fit < 50 ms.
 - Touch to PC injection: < 10 ms median over Wi-Fi.
 - Bitrate: 8-15 Mbit/s for normal desktop use, capped at 20 Mbit/s. Near 0 when idle
   (KWin sends no frames when nothing changes).
@@ -262,8 +264,20 @@ PC (annexd)                                          Surface (annex)
      no GStreamer, full control. **Decided 2026-12-11: (b)** (`scratch/m0/vdec` is bit-exact at
      ~0.9 ms/frame; GStreamer's element allocates MMAP buffers). Preferred if (a) proves tegra_vde works and the slice
      parameters stay simple (one slice, no B-frames, CAVLC only: tegra_vde has no CABAC).
-- Presentation: newest complete decoded frame is committed after each `wl_surface.frame`
-  callback; older ones are dropped (no queue growth = bounded latency).
+- Presentation (**decided 2026-12-12: the mailbox**, after measuring; it replaced the adaptive playout
+  delay decided 2026-12-11): a new decoded frame replaces any frame not committed yet; it is committed at
+  once if no frame callback is pending, else on the callback. rtshell shows a commit that arrives while
+  it has a flip pending one vblank later, and its frame callback comes right after its render, so this
+  is an elastic two-frame FIFO following rtshell's own render cadence: commit->shown two vblanks
+  (31.9 ms), latency rises a vblank when a frame is late (a repeat, no skip). Measured on 52/80, 10 min:
+  0.02 skips/repeats per 10 s on full-screen motion (p50 52.9 ms capture->shown), 0.12 on the clip
+  (43.6 ms); unaffected by Control Center; back on the plane after Home. The adaptive delay (built as
+  `pacing.rs`, `--scheduler`) did worse on the device (0.14 events, 58.3 ms), and a timer-driven FIFO
+  committing just after each vblank (`fifo.rs`, `--fifo`; a vblank less latency when it works) got stuck
+  a vblank late after Control Center: it has to guess rtshell's state. Both stay as debug options;
+  `annex --replay TRACE` simulates them on recorded traces (`--trace`). A buffer the display holds is
+  never decoded into: a capture buffer goes back to V4L2 use only after `wl_buffer.release` (11 capture
+  buffers). Lower latency would need rtshell to render late in the vblank interval (surface-rt).
 - 1366 isn't a multiple of 16: the stream is coded at 1376x768 with SPS cropping to 1366;
   the Wayland buffer uses a viewport or the crop (checked in milestone 0).
 - Touch: `wl_touch` down/motion/up/frame/cancel -> normalised positions -> control channel.
@@ -408,10 +422,11 @@ thread, UDP thread: replay -> decrypt -> reassembly -> NACK), `decode/` (ported 
    TCP delay in bursts). Gates: 60.0 fps, decrypt + decode + receive < ~15 % of a core, no
    keyframe requests outside outages, RSS < 30 MB.
 2. Display: fullscreen, linux-dmabuf v4 (YU12 in a scanout tranche), one wl_buffer per capture
-   buffer (1366 wide, pitch 1376), mailbox pacing, drift rule (skip/repeat counted), idle
-   inhibit, wp_presentation. Measure shown fps, skipped/repeated vblanks per 10 s,
-   capture->shown p50/p99, annex + rtshell CPU, `on_plane=1`, under Control Center animation
-   and app switches. Gate: < 1 skip/repeat per 10 s.
+   buffer (1366 wide, pitch 1376), idle inhibit, wp_presentation; presentation: the mailbox (4.4,
+   decided 2026-12-12 after the adaptive playout delay lost on the device). **Done 2026-12-12**:
+   `on_plane=1`, motion 0.02 / clip 0.12 skips+repeats per 10 s, capture->shown p50 52.9 / 43.6 ms,
+   annex 19.6 / 13.0 % and rtshell ~11 % of a core, Control Center and Home and back checked
+   (next-session "M3 step 2: display"). Gate: < 1 skip/repeat per 10 s.
 3. Touch + circles (ARGB SHM subsurfaces, 250 ms fade), edge mask (4.5.2). Measure touch ->
    injection p50 (< 10 ms), circle in the next vblank, video unaffected while touching.
 4. Status screens ("Looking for your PC...", code, waiting for Accept, Rejected/Busy/timeout),
@@ -437,6 +452,11 @@ user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
   132/40 gaps < 15 ms; 52/80 (chosen, for the user's other devices) 10 min with 0 frames lost,
   0 keyframe requests, typical gaps ~37 ms, 2 over 50 ms (max 77). So: fix the cause (a clear
   channel); NACK covers the rest; display pacing must allow ~40 ms of jitter on 52/80.
+- NACK timing on the Surface (found 2026-12-11, next-session "M3 step 1 gates"): the receive loop
+  waits with `SO_RCVTIMEO`, which `CONFIG_HZ=100` rounds up to 10 ms jiffies, so the 2 ms tail rule
+  and NACK deadlines really fire 10-20 ms late. That slack hides 52/80's ~30 ms mid-frame pauses;
+  a precise wait (`poll`) NACKed ~23 datagrams per pause (all arrived late, none lost). Make the
+  grace explicit (about one frame on Wi-Fi?) before changing the receive loop.
 - ~~Decoder CPU: ~9 ms of kernel time per frame in tegra_vde (M0.2)~~ Cache maintenance on
   the MMAP capture and bitstream buffers. Tegra GEM dmabufs on both queues: ~0.9 ms/frame,
   116 fps max, bit-exact (M0.3, 2026-12-10).
@@ -445,6 +465,11 @@ user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
 - Clock drift: the Surface and PC clocks differ by ~0.016 % even with the 60 Hz mode (4.5.5),
   so one frame is skipped or repeated every ~1-2 min. Within budget; annex needs a rule for it
   (skip the oldest when two frames wait, repeat when none) and counts it in `--stats`.
+  Measured 2026-12-12 (display traces): against the Surface's own clock the panel runs
+  59.9971-59.9997 Hz and the source arrives at 59.9975-60.0003 Hz (the Surface's clock is off
+  about as much as the panel), so one slot of drift per 30-60 min; the mailbox absorbs it.
+- rtshell stops presenting for 1-3 s now and then (seen in ~1 of 10 min, every presentation mode,
+  nothing in dmesg; 2026-12-12). Cause unknown (surface-rt).
 - Should the Type Cover's keyboard and touchpad also be forwarded? (Not in scope now.)
 - ~~**Cost of a lost frame**~~ decided 2026-12-11: NACK + retransmit (4.2); built the same
   day: at 0.5 % random loss on loopback, 60.0 fps, 0 frames lost, 0 keyframe requests

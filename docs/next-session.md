@@ -1,5 +1,13 @@
 # Next session
 
+Updated 2026-12-12 ~00:30: **M3 step 2 (display) done**: on plane 76, 60 fps, < 1 event/10 s, the callback mailbox
+as the default (decided by the user after it beat the adaptive scheduler on the device; "M3 step 2: display").
+Before that:
+
+Updated 2026-12-11 night: **M3 step 1 done** (motion run with real KWin capture -> Surface; gates under "M3 step 1
+gates"). **Step 2 (display) plan agreed** (adaptive playout delay; 52/80 kept with ~55-60 ms median accepted for now;
+under "M3 step 2 proposal", now in PLAN 4.4/7). Step 2 not started. Before that:
+
 Updated 2026-12-11 late evening: **NACK + retransmit built and measured (committed as `a98676e`)**: at 0.5 % random loss
 60.0 fps, 0 frames lost, 0 keyframe requests (M1: 12-31 fps); see "NACK" below. Next: M3.
 
@@ -17,10 +25,13 @@ desk (see "M2" below). M1 done the same day.
 3. ~~Loss: NACK + retransmit~~ done 2026-12-11 (under "NACK", design in PLAN 4.2); committed as `a98676e`.
    Real Wi-Fi bursts get measured with the Surface in M3.
 4. M3 (Surface app; decoder option (b) decided): **plan agreed in outline 2026-12-11, steps 0-4 in PLAN 7**.
-   Step 0 done 2026-12-11 (decrypt 4.8 % of a core at 13.6 Mbit/s; under "M3"). Next: step 1 (headless).
-   **Uncommitted**: `crates/annex` (steps 0-1), `justfile` (`surface`, `surface-run`), `Cargo.toml`/`Cargo.lock`
-   (workspace member), `CLAUDE.md` (Surface build commands). The docs (PLAN 4.5.2, M3 steps in section 7, the
-   Wi-Fi fix, this file) were committed on their own on 2026-12-11 at the user's request.
+   Step 0 done 2026-12-11 (decrypt 4.8 % of a core at 13.6 Mbit/s; under "M3"). **Step 1 done 2026-12-11 night**
+   ("M3 step 1 gates"). **Step 2 (display) done 2026-12-12** ("M3 step 2: display"): video on plane 76, the
+   **callback mailbox is the default** (user's decision after it beat the agreed adaptive scheduler on the
+   device); gates: motion 0.02 events/10 s at p50 52.9 ms, clip (see there), Control Center fine, Home and back
+   fine except a stale first frame on return. Next: step 3 (touch + circles, edge mask in rtshell).
+   **Committed**: M3 steps 0-2 (`crates/annex`, `justfile`, `Cargo.toml`/`Cargo.lock`, `CLAUDE.md`, the docs) in
+   "M3 steps 0-2: Surface app decodes on tegra_vde and shows the stream under rtshell" (2026-12-12). Not pushed.
    Step 1 plan (PLAN 7): `net/` modelled on annex-view (`main.rs` discovery/pairing/control,
    `receive.rs` replay -> decrypt -> Reassembler -> NACK), pairing code in the log; `decode/` ported from
    `scratch/m0/vdec` (`h264.rs`, `sys.rs`, decode loop in `main.rs`; GEM dmabufs on both queues, 2 MiB
@@ -170,8 +181,207 @@ no forwarding) + `~/.ssh/config` Host 192.168.1.77, so plain `ssh`/`just surface
   802.11n: 40 MHz max either way. 2.4 GHz unchanged (ch 1, 40 % interference). Risk: a radar detection moves the
   AP off its DFS channel for 30 min (60 s CAC on 52 and 132; 120-128 need 10 min).
 
-Next: M3 step 1's remaining check on the fixed link: `scratch/m1/motion.sh` (the 10-minute run with the clip is
-done above, on 52/80). If the ~40 ms pauses on 52/80 hurt display pacing in step 2+, compare 132/40 over 10 min.
+### M3 step 1 gates (2026-12-11 night, 52/80, real KWin capture)
+
+`scratch/m3/motion.sh SECONDS [NAME]` (new): `ssh` runs `annex/annex --seconds N` on the Surface (`ANNEX_BIN`
+overrides), waits for `Virtual-annex`, plays ffplay `testsrc2` 1366x768@60 fullscreen on it through the KWin script;
+annexd from `target/release/annexd` in the background. Logs `scratch/m3/motion-*.log` (Surface), `annexd-motion.log`.
+testsrc2 is the hard case: full-screen motion, **13.6-14.1 Mbit/s, ~1530 datagrams/s** (the clip: 6 Mbit/s, ~720/s).
+Two 2-minute runs (`motion-2min`, `motion-final`, 24 windows of 5 s each) + a 20 s smoke run:
+
+| gate (PLAN 7 step 1) | result | |
+|---|---|---|
+| 60.0 fps | 59.6-60.2 per window (first window ~44: ffplay starts 1.5 s in) | pass |
+| < ~15 % of a core (receive + decrypt + decode) | **testsrc2: 15.2-16.7 % (p50 16.0-16.1)**: receive 11.8-12.8, decode 3.2-4.4; clip: 10.1-13.3 % | **marginal fail on full motion**, pass on desktop-like content |
+| no keyframe requests outside outages | 0, except 1 during a 466 ms Wi-Fi outage (17 frames lost, `motion-final` at 110 s) | pass |
+| RSS < 30 MB | 3.0-3.1 MB | pass |
+
+Also: capture->decoded p50 12.97-14.25 ms (clip: 11.0-11.7), per-window p99 median 30.2 ms, per-window max median 39 ms;
+hw decode p50 7.7-8.2 ms; longest datagram gap per window p50 32.6-35.8 ms, p90 38.5-72 ms; gaps > 50 ms 3 and 10
+per 2 min; loss bursts: 1 (4 datagrams) and 4 (27), all repaired by NACK; control TCP retransmits 0-1; handshake
+6.9-16 ms. PC: encode p50 1.31-1.37 ms, capture->sent p50 2.8-3.1 ms, 0 send errors.
+
+**Why receive costs ~12 %**: per datagram ~55 us, of which decrypt 34 us; plus ~3.8 % fixed (fit of clip vs
+testsrc2). The Surface's clocksource is `timer_us` (no arch timer -> **no vDSO: `clock_gettime` is a syscall, ~1.6
+us**, measured); the loop reads the clock ~7 times and calls `setsockopt(SO_RCVTIMEO)` once per datagram (~2-3 % of
+a core at 1530/s). Levers, not done: one clock read per iteration, no per-datagram setsockopt, `recvmmsg`.
+- **Tried and reverted**: non-blocking socket + `poll()` + one clock read. A/B (60 s each, alternating): old loop 0
+  datagrams missing twice; new loop 2055 and 2298 "missing" (105 bursts/min of ~23 consecutive datagrams, ~30 ms)
+  with replayed 3531 = **the originals arrived ~30 ms late, after the NACK**: not loss. Cause: `CONFIG_HZ=100`, so
+  the old `SO_RCVTIMEO` waits are rounded up to 10 ms jiffies and the tail rule (`TAIL_US` 2 ms) / NACK deadlines
+  fire 10-20 ms late; the precise `poll()` exposes that **on 52/80 a whole frame can pause ~30 ms mid-stream**.
+  The working behaviour leans on that accident (PLAN 8). Any receive-loop optimisation must first make the NACK
+  timing explicit (e.g. a tail/gap grace of ~1 frame on Wi-Fi), then A/B again.
+- Kept: `EINTR` from `recv` is ignored (the old loop died with "Interrupted system call" on resume from suspend).
+- **The Surface suspends during headless runs**: rtshell `[idle.battery]` dims at 270 s, blanks at 300 s, then
+  sleeps; annex has no idle inhibit until step 2. Tap the Surface during long headless runs.
+- Not checked here: the 10-minute run with motion (the clip's 10 minutes is above).
+
+### M3 step 2: display (2026-12-11, late night; 52/80; logs, traces and scripts in `scratch/m3/display/`)
+
+Built (`crates/annex`, uncommitted): `display.rs` (sctk 0.21 without xkbcommon, calloop main thread: xdg-toplevel
+fullscreen, app_id `annex`, linux-dmabuf v4 default-feedback check for YU12 LINEAR in a scanout tranche, one
+`wl_buffer` per capture buffer, idle inhibitor, `wp_presentation` feedback per commit, `--trace FILE` CSV per frame),
+`pacing.rs` (playout scheduler, pure logic, 8 tests, `simulate`), `replay.rs` (`annex --replay TRACE [...]`, runs
+on the PC), decoder: 11 capture buffers (3 refs + 8), a held mask (`Shared::held`) so a buffer the display holds is
+never decoded into, back only on `wl_buffer.release`; report on its own `stats` thread; rtshell CPU in the report.
+`--headless` = step 1, `--mailbox` (debug) = newest frame on each frame callback (the baseline). Debug env:
+`ANNEX_PLAYOUT_MS` (fixed D), `ANNEX_MARGIN_MS`. Run: `scratch/m3/display/run.sh clip|motion SECS NAME [args]`
+(annexd must run: `just daemon-clip` / `just daemon`; fetches the trace and rtshell's log lines), analysis
+`scratch/m3/display/analyze.py TRACE [WINDOW_S]`. Over SSH the app needs `XDG_RUNTIME_DIR=/run/user/1000
+WAYLAND_DISPLAY=wayland-1`.
+
+- Works first time apart from one thing: rtshell sends the "activated" configure after the first buffer and only
+  shows the window after a commit that follows its ack (annex now commits after every configure).
+- **`video elements=1 on_plane=1`** in rtshell's log in every run; wl_buffer 1366x768 with pitch 1376/688/688
+  (rtshell's import check accepts stride > width), so no viewport was needed. Buffer waits 0 in steady runs.
+- **How rtshell latches commits** (measured with presentation feedback; rtshell `backend/udev.rs` render/vblank):
+  a commit while rtshell has no flip pending renders at once and shows at the next vblank; a commit while a flip is
+  pending waits for that vblank's render and shows one later. The frame callback comes right after a render, so
+  "commit on callback" always lands on a pending flip: **commit->shown 31.9 ms (two vblanks)**. Committing 4 ms
+  before a vblank: commit->shown 3.9 ms, but rtshell misses the flip for 4 % of commits at 4 ms lead, ~1 % at
+  6 ms, ~0.5 % at 8 ms (timer lead measured 3.85-3.89 ms, so not annex's timer; rtshell renders only annex then,
+  0.9 ms avg, 3.5 ms max) and then every later commit lands on a pending flip (self-sustaining "slipped" mode);
+  resyncing (skip one vblank) costs a skip + repeat each time: 2-3 per 5 s, fails the gate. **Committing 1 ms
+  after the previous vblank (margin 15.7 ms) never slipped** (0 in 2+10 min): commit->shown 15.62 ms flat. That is
+  the same deadline as the mailbox's (the render at the previous vblank). An rtshell change could buy ~12 ms
+  (render late in the interval, or find what delays the flip by > 4-8 ms): not done, surface-rt's call.
+- **Clock drift is ~10x smaller than PLAN assumed**: in the Surface's own clock the panel runs 59.9971-59.9997 Hz and
+  the source arrives at 59.9975-60.0003 Hz (traces; the Surface's clock is off by about as much as the panel), so
+  one slot of drift per 30-60 min, not per ~100-250 s.
+- rtshell's 2 s "frame stats" lines had 3-5 s holes in 2 runs (one pacer, one mailbox): in the pacer run rtshell
+  presented nothing for 2.8 s (9 commits discarded, all buffers held, decoder waited 880 ms, keyframe request).
+  Nothing in dmesg. Not explained; rare (2 in ~25 min of runs).
+
+**Baseline: mailbox (newest frame on the frame callback), 10 min each** (events = skips + repeats; per 10 s window,
+first window (start) and last (partial) excluded):
+
+| | clip (`base-clip-10min`) | motion, real KWin (`base-motion-10min`) |
+|---|---|---|
+| events per 10 s | **0.12** (3 skips, 4 repeats; 52/58 windows 0, max 2) | **0.02** (1 repeat; max 1) |
+| capture->shown p50 / p99 / max | 43.6 / 57.0 / 60.2 ms | 52.9 / 55.8 / 56.2 ms (per window 33-55: phase) |
+| capture->decoded p50 / p99 / max | 12.1 / 21.5 / 44.9 | 14.9 / 28.0 / 43.4 |
+| commit->shown p50 / p99 | 30.7 / 32.2 | 31.8 / 32.2 |
+| annex CPU (% of a core, median of 5 s windows) | 13.0 (12.4-16.7) | 19.6 (16.6-21.0) |
+| rtshell CPU | 11.0 (10.2-11.8) | 11.6 (7.4-12.6) |
+| frames lost / keyframe requests | 0 / 0 | 0 / 0 |
+| RSS | 3.7 MB | 3.7 MB |
+
+**The plan's prediction was wrong: the mailbox passes the gate.** rtshell's two-vblank pipeline plus the one-deep
+mailbox is an elastic FIFO: when two frames arrive in one interval the first is committed at once and the second
+waits for the callback, so both are shown (one vblank later), no skip; latency rises one vblank and only comes down
+in a source gap or with a skip. The cost is latency: commit->shown 31.9 ms.
+
+**Scheduler (`pacing.rs`), tuned offline** (`annex --replay` on the two baseline traces; the replay assumes each
+commit shows at the vblank aimed at, i.e. no slips/stalls): commit at `margin` 15.7 ms before the vblank; deadline
+`capture_pc + base + D` mapped to the first vblank after it, sticky phase (hysteresis 0.4 vblank); a frame is late
+only if it arrives later than 8 ms (`late_lead`) before its vblank. D only works in whole vblanks in steady state
+(slots are sticky), so the choice is 0 or 1-2 vblanks. On these traces:
+
+| policy | clip events / p50 | motion events / p50 |
+|---|---|---|
+| fixed D 0 | 2.00 / 42.2 ms | 15.4 / 40.8 |
+| fixed D 16.7 ms | 0.36 / 42.5 | 0.19 / 53.4 |
+| adaptive, attack on 2nd late in 10 s, hindsight decay 60 s | 0.24 / 43.5 | 0.26 / 50.5 |
+| **adaptive, attack on 1st late** (default now) | 0.14 / 56.7 | 0.16 / 54.7 |
+| attack on 1st, never decay | 0.05 / 57.2 | 0.10 / 70.1 |
+
+**Device run, scheduler (attack on 1st late, hindsight decay, margin 15.7 ms), motion 10 min** (`pacer-motion-10min`):
+**0.14 events per 10 s** (3 skips, 5 repeats; 52/58 windows 0, max 2), **capture->shown p50 58.3, p99 77.3 ms**;
+commit->shown 15.6 flat, slipped 3 / 1 resync in 10 min, buffer waits 0, keyframe requests 0, no rtshell hole; D
+0 ms in 44 windows, 16.7 in 57, 33.3 in 18 (a 64 ms late frame at 370 s held D at 33 for ~90 s); annex 19.8 % CPU
+(16.1-22.0), rtshell 11.2 % (6.8-12.2). The clip was not run with the scheduler.
+
+**So on the device the scheduler lost to the mailbox on motion: more events (0.14 vs 0.02) and higher latency
+(58.3 vs 52.9 ms p50).** Both pass the gate. Why: both have the same deadline (the render at the previous vblank),
+but the scheduler drops on a late frame or adds whole vblanks of D for the jitter's tail, where the FIFO just
+shows every frame a vblank later.
+
+**Decided by the user (2026-12-12, ~00:05): the mailbox is the default.** First tried as a timer-driven FIFO
+(`fifo.rs`: queue of 2, oldest first, one commit per vblank 1 ms after the previous vblank, trim an unneeded
+backlog after 60 s, resync after 3 slips with back-off): 10 min motion (`fifo-motion-10min-b`) **0.14 events/10 s,
+p50 56.1 p99 61.7 ms**, 0 slips; an earlier version with a 60 s slip rule got stuck a vblank late for 120 s after a
+single extra rtshell render (`empty=1` in its frame stats). **Under Control Center it failed** (`fifo-ui`): every
+commit slips while the panel animates (expected), but afterwards the resyncs kept failing and latency stayed at
+~75 ms; commits came 17.2-17.6 ms before their vblank instead of 15.7 (the vblank grid, anchored on each
+presentation timestamp, is off by ~1.6 ms around rtshell's animations; not explained). The timer approach has to
+guess rtshell's state; the callback mailbox follows its render cadence. **So the default is the callback mailbox
+as measured in the baselines**; `--fifo` and `--scheduler` stay as debug options (`annex --replay` simulates either).
+Also from the FIFO work, kept for both timer modes: no commit while 3 commits are unanswered (rtshell stalls
+1-3 s now and then, in every mode: with timer commits it held all buffers, the decoder waited 0.9-1.5 s and asked for
+a keyframe; the callback mailbox doesn't commit without callbacks anyway).
+
+**UI test with the mailbox** (`scratch/m3/display/ui.sh NAME`: 60 s motion; 15 s in, `ui.script` through rtshell's
+input scripts (`$XDG_RUNTIME_DIR/rtshell-script` + SIGUSR2): Control Center x3 (right-edge swipe, 1.5 s, tap outside),
+Home and back x3 (`home`); `mailbox-ui`):
+- Control Center over the video: **0 skips, 1-2 repeats** in the 10 s around three open/close cycles; the video stays
+  on plane 76 (`on_plane=1` throughout; rtshell composites the panel on the primary).
+- Home and back: the video leaves the screen (`elements=0`) and is back on plane 76 each time (`on_plane=1` ~20 ms
+  after "switch done to=app"). While hidden, rtshell sends a frame callback once a second, so frames are replaced in
+  the mailbox (counted as skips, and the counter sees the gap as repeats: those windows' numbers aren't hitches).
+  **On return the first frame shown can be up to ~2 s old** (capture->shown max 2046 ms: the frame committed at the
+  last once-a-second callback while hidden), for about two vblanks, then the newest. Not fixed yet (step 4 or
+  later; a fix: drop the stale frame when the window becomes visible again, e.g. on the first callback after a
+  long gap, or commit the newest at once on `wl_surface.enter`).
+- The Overview isn't covered: closing it goes to Home; back to the app needs a tap on its tile (coordinates).
+
+**Final build, mailbox default, clip 10 min** (`mailbox-clip-10min`): 1.05 events/10 s on average, but 58 of the 61
+are one rtshell stall (its stats log jumps 23:09:06.8 -> 09.8; ~1 s without callbacks, every new frame replaced the
+waiting one; no buffer waits, no frames lost, no keyframe request); the other 57 windows: 3 events (~0.05/10 s).
+capture->shown p50 45.4, p99 49.5 ms; annex 12.8 % (12.0-15.5), rtshell 10.2 % (8.0-11.8) of a core; RSS 3.7 MB;
+`on_plane=1`. Motion with the mailbox is the baseline above (same code path). **The rtshell stalls (1-3 s, ~1 per
+10 min, in every mode) are now the largest source of skips**: a surface-rt question.
+
+Lessons: a blind decay after 30 s calm oscillated (D 8x up, 8x down in 10 min); decay is now by hindsight (over the
+last 60 s no frame would have been late with a vblank less). The replay can't reproduce the measured mailbox
+(simulating it with "newest wins" gives thousands of skips; the real one is a FIFO), so device runs decide.
+
+### M3 step 2 proposal (2026-12-11 night; **agreed by the user**: adaptive delay, stay on 52/80, ~55-60 ms median accepted for now; no code yet)
+
+rtshell already has what step 2 needs (source, `~/Desktop/surface-rt/shell`): linux-dmabuf v4 with YU12 LINEAR in
+a scanout tranche of every feedback (`udev.rs` 309/592), `wp_presentation` with hardware vblank timestamps
+(Vsync|HwClock|HwCompletion), `zwp_idle_inhibit_manager_v1`, viewporter. Frame callbacks are sent after each
+rtshell render (or its estimated-vblank timer). So no rtshell change is expected for step 2.
+
+**Why plain mailbox fails on 52/80**: with "commit the newest frame on each callback", every frame that arrives
+more than one vblank after its usual time shows as a repeat followed by a skip. Each 5 s window has a ~37 ms pause
+(above), so that's >= 2 events per 10 s against the gate of < 1.
+
+**Proposal: adaptive playout delay** (a jitter buffer of a few decoded frames, on the vblank grid):
+- Each frame gets a target time = capture time (PC) + `base` + `D`. `base` = sliding-window minimum (~10 s) of
+  (ready on the Surface - capture on the PC): the minimum one-way time incl. clock offset. It doesn't depend on
+  RTT symmetry and tracks PC/Surface clock drift. `D` = playout delay.
+- The vblank grid comes from `wp_presentation` feedback (last vblank time + refresh 16.668 ms). Each frame maps to a
+  vblank slot; its phase is kept mid-interval (hysteresis), so small jitter never flips a frame between slots.
+  On each frame callback: commit the newest frame whose slot is the next vblank. Two frames due in one slot ->
+  skip the older (counted); none, while the capture times show one was due -> repeat (counted). Idle desktop
+  (KWin sends nothing) is never counted.
+- `D` adapts: **fast attack** (a late frame raises D by its lateness, rounded to vblanks: one repeat, no skip),
+  **slow decay** (after ~30 s without late frames, lower D by one vblank). Changes of D, and the drift re-phase
+  (panel 59.996 vs 60.000 Hz: one slot shift per ~100 s), are done **during an idle gap** when KWin sends nothing.
+  That way they're invisible and not counted; under continuous motion they cost one counted skip/repeat.
+- Outage rule: lateness above a cap (~100 ms) is an outage: no D increase; show the newest frame at once.
+- Hidden (Home/Overview: no frame callbacks): decoding continues, frames go back to the decoder; on return, the
+  newest frame (rtshell notes' rule).
+- **Buffer lifecycle**: a capture buffer goes back to V4L2 only after `wl_buffer.release`. Count: decoder refs 3
+  + 1 decoding + queue (D/T ~3) + 2 held by rtshell (on screen, pending) -> ~10-12 capture buffers (1.58 MB GEM
+  each, not RSS).
+- Expected on 52/80: D ~40-45 ms capture->shown (frame p99 ~30 ms, window max ~39 ms) vs ~28-30 ms on 132/40.
+  **Conflict with the budget**: glass-to-glass < 50 ms median = capture->shown + KWin render->capture + panel
+  scanout (avg ~8 ms). So 52/80 gives smoothness at ~55-60 ms median; 132/40 gives both. User's call (below).
+
+Order (each step measured before the next):
+1. `display.rs` (sctk/calloop main thread; deps already in PLAN 6): xdg-toplevel fullscreen, app_id `annex`,
+   dmabuf v4 feedback check (YU12 LINEAR in a scanout tranche, else exit with a message), one wl_buffer per capture
+   buffer (3 planes, pitch 1376/688/688, 1366x768 via viewport crop), release-before-requeue, idle inhibit,
+   presentation feedback.
+2. Plain mailbox first, with counters (shown fps, repeats/skips per 10 s, capture->shown p50/p99 from presentation
+   feedback) and a **per-frame trace** (capture, ready, decoded, presented): `on_plane=1` in rtshell's log;
+   baseline on 52/80.
+3. `pacing.rs`: the playout scheduler as pure logic (events in, decisions out), unit-tested, **tuned offline on
+   the real arrival traces from step 2**; `ANNEX_PLAYOUT_MS` (debug env) to fix D for experiments.
+4. Gates: clip + motion, 10 min each on 52/80: skips/repeats per 10 s (< 1), capture->shown p50/p99, annex + rtshell
+   CPU, `on_plane=1`, under Control Center animation and app switches (Home and back).
 
 ## NACK (2026-12-11, late evening)
 

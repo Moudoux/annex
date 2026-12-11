@@ -27,3 +27,18 @@ daemon-clip clip="scratch/m0/clip.bgr0":
 view *args:
     cargo build --release -p annex-view
     target/release/annex-view {{args}}
+
+surface_host := env("ANNEX_SURFACE", "alarm@192.168.1.77")
+surface_target := "armv7-unknown-linux-gnueabihf"
+
+# Surface app: cross-build (surface-rt's clang + lld wrapper and sysroot), copy to ~/annex/ there
+surface:
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER={{home_directory()}}/Desktop/surface-rt/build/shell/armv7-cc \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9" \
+        cargo build --release -p annex --target {{surface_target}}
+    ssh {{surface_host}} mkdir -p annex
+    scp -q target/{{surface_target}}/release/annex {{surface_host}}:annex/annex
+
+# Build, copy and run the Surface app over SSH with ARGS
+surface-run *args: surface
+    ssh {{surface_host}} annex/annex {{args}}

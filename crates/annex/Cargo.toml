@@ -1,0 +1,20 @@
+[package]
+name = "annex"
+description = "annex on the Surface RT: decodes the PC's stream on tegra_vde and shows it under rtshell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+annex-proto.workspace = true
+annex-keys.workspace = true
+getrandom = { workspace = true, features = ["std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+smithay-client-toolkit.workspace = true
+nix = { workspace = true, features = ["ioctl", "time", "hostname"] }
+
+[lints]
+workspace = true

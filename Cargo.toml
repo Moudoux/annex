@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/annex-proto", "crates/annex-keys", "crates/annexd", "crates/annex-view"]
+members = ["crates/annex-proto", "crates/annex-keys", "crates/annexd", "crates/annex-view", "crates/annex"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,7 +24,7 @@ wayland-backend = "0.3"
 wayland-scanner = "0.31"
 pipewire = "0.10"
 ffmpeg-next = { version = "9.1", default-features = false }
-smithay-client-toolkit = "0.21"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] } # no xkbcommon: not in the Surface sysroot, no keyboard needed
 snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] } # remote_desktop needs screencast to build
 reis = { version = "0.7", features = ["tokio"] }

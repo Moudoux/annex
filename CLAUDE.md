@@ -24,7 +24,10 @@ Cargo workspace (PLAN.md section 5):
   notification), `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
-- `crates/annex`: the Surface app, from M3.
+- `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
+  window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `fifo.rs` / `pacing.rs` (timer-driven
+  presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
+  trace, runs on the PC), `stats.rs`.
 
 ## Commands
 
@@ -38,10 +41,15 @@ Cargo workspace (PLAN.md section 5):
   device; never point two programs at the same dir).
 - `scratch/m1/motion.sh SECONDS [view args]`: viewer + an ffplay pattern moved onto
   `Virtual-annex` by a KWin script.
-- Surface builds cross-compile for `armv7-unknown-linux-gnueabihf` the way
-  `~/Desktop/surface-rt/build/shell/build.sh` does (its `armv7-cc` linker wrapper and
-  `sysroot/`); `scratch/m0/vdec/xbuild` has a copy that works from this repo. Don't change the
-  surface-rt setup from here.
+- `just surface` cross-builds `crates/annex` for `armv7-unknown-linux-gnueabihf` with
+  `~/Desktop/surface-rt/build/shell/armv7-cc` (its clang + lld wrapper and `sysroot/`) and copies
+  it to `~/annex/annex` on the Surface; `just surface-run ARGS` also runs it over SSH
+  (`ANNEX_SURFACE` overrides `alarm@192.168.1.77`). Don't change the surface-rt setup from here.
+  Over SSH the window needs `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1`;
+  `scratch/m3/display/run.sh clip|motion SECS NAME [args]` runs it with a trace and fetches rtshell's log
+  (`analyze.py` summarises a trace; `ui.sh NAME` adds Control Center and Home and back through rtshell's input
+  scripts). annex debug: `--headless`, `--fifo`, `--scheduler`, `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`; the default
+  presentation is the mailbox (PLAN 4.4).
 
 ## Invariants (never break these)
 
@@ -91,6 +99,10 @@ Cargo workspace (PLAN.md section 5):
   really is that stream (device and inode compared).
 - The PC's nftables input chain drops the PC's own looped-back broadcast (it arrives on enp6s0),
   hence annexd's extra beacon to 127.0.0.1.
+- rtshell shows a commit made while it has a flip pending one vblank later; the frame callback comes right after
+  its render. Committing on the callback costs two vblanks; committing 4-8 ms before a vblank sometimes misses
+  and then stays a vblank late. Timer-driven commits also go wrong around rtshell's animations; the default
+  mailbox (commit on the callback) follows rtshell's cadence (PLAN 4.4, next-session "M3 step 2").
 - KWin won't start a touch window-move while a physical mouse button is held: in annex-view,
   mouse drags don't move windows (taps work); use `--drag` to test drags.
 - ashpd 0.14: `remote_desktop` needs the `screencast` feature to build; it uses zbus 6.
