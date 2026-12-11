@@ -17,6 +17,8 @@ pub const PING_INTERVAL_US: u64 = 1_000_000;
 pub const MAX_NAME: usize = 63;
 /// Most touch contacts in one frame (PLAN 4.3).
 pub const MAX_CONTACTS: usize = 10;
+/// Most ranges in one `Nack` (322 B body).
+pub const MAX_NACK_RANGES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -42,6 +44,13 @@ pub enum Phase {
     Up = 2,
     /// The touch was taken away (e.g. by a compositor gesture): lift without effect.
     Cancel = 3,
+}
+
+/// Consecutive datagram counters `[first, first + len)`, `len >= 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterRange {
+    pub first: u64,
+    pub len: u16,
 }
 
 /// One contact in a touch frame. Positions are normalised to the viewer's surface in its
@@ -92,6 +101,9 @@ pub enum Message {
     Bye { reason: ByeReason },
     /// Viewer -> PC: one touch frame (every contact that changed). `t_us` = viewer clock.
     Touch { t_us: u64, contacts: Vec<Contact> },
+    /// Viewer -> PC: these video datagrams (by counter) didn't arrive; send them again.
+    /// 1 to [`MAX_NACK_RANGES`] ranges; extra ranges are not encoded.
+    Nack { ranges: Vec<CounterRange> },
 }
 
 const HELLO: u8 = 1;
@@ -102,6 +114,7 @@ const PONG: u8 = 5;
 const BYE: u8 = 6;
 const PAIR_PENDING: u8 = 7;
 const TOUCH: u8 = 8;
+const NACK: u8 = 9;
 
 impl Message {
     /// Append the body (no length prefix, not encrypted).
@@ -156,6 +169,15 @@ impl Message {
                     out.push(c.phase as u8);
                     out.extend_from_slice(&c.x.to_le_bytes());
                     out.extend_from_slice(&c.y.to_le_bytes());
+                }
+            }
+            Message::Nack { ranges } => {
+                out.push(NACK);
+                let n = ranges.len().min(MAX_NACK_RANGES);
+                out.push(n as u8);
+                for r in &ranges[..n] {
+                    out.extend_from_slice(&r.first.to_le_bytes());
+                    out.extend_from_slice(&r.len.to_le_bytes());
                 }
             }
         }
@@ -226,6 +248,22 @@ impl Message {
                 }
                 Message::Touch { t_us, contacts }
             }
+            NACK => {
+                let n = r.u8()? as usize;
+                if n == 0 || n > MAX_NACK_RANGES {
+                    return Err(Error::Invalid("nack range count"));
+                }
+                let mut ranges = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let first = r.u64()?;
+                    let len = r.u16()?;
+                    if len == 0 || first.checked_add(u64::from(len)).is_none() {
+                        return Err(Error::Invalid("nack range"));
+                    }
+                    ranges.push(CounterRange { first, len });
+                }
+                Message::Nack { ranges }
+            }
             t => return Err(Error::Kind(t)),
         };
         r.finish()?;
@@ -289,6 +327,17 @@ mod tests {
                     })
                     .collect(),
             },
+            Message::Nack {
+                ranges: vec![CounterRange { first: 5, len: 1 }],
+            },
+            Message::Nack {
+                ranges: (0..MAX_NACK_RANGES as u64)
+                    .map(|i| CounterRange {
+                        first: u64::MAX / 2 + i * 1000,
+                        len: u16::MAX,
+                    })
+                    .collect(),
+            },
         ]
     }
 
@@ -338,6 +387,14 @@ mod tests {
         t.pop();
         t.extend_from_slice(&[1, 0, 9, 0, 0, 0, 0]);
         assert_eq!(Message::decode_body(&t), Err(Error::Invalid("touch phase")));
+        assert_eq!(
+            Message::decode_body(&[NACK, 0]),
+            Err(Error::Invalid("nack range count"))
+        );
+        let mut n = vec![NACK, 1];
+        n.extend_from_slice(&7u64.to_le_bytes());
+        n.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(Message::decode_body(&n), Err(Error::Invalid("nack range")));
     }
 
     #[test]

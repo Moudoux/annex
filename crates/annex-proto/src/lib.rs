@@ -6,6 +6,8 @@
 //! - [`video`]: UDP video datagrams and the packetiser that splits an encoded frame.
 //! - [`pace`]: when to send each datagram of a frame, so a keyframe isn't one burst.
 //! - [`reassembly`]: rebuilding frames on the viewer, loss detection, decodability.
+//! - [`nack`]: which missing datagrams the viewer asks for again, and when it gives up.
+//! - [`retransmit`]: the PC's copy of recent datagrams, to answer those requests.
 //! - [`keyframe`]: how often a viewer asks for a keyframe and when the PC honours it.
 //! - [`control`]: messages on the TCP control channel.
 //! - [`beacon`]: the discovery broadcast.
@@ -20,14 +22,16 @@ pub mod beacon;
 mod bytes;
 pub mod control;
 pub mod keyframe;
+pub mod nack;
 pub mod noise;
 pub mod pace;
 pub mod reassembly;
 pub mod replay;
+pub mod retransmit;
 pub mod video;
 
 /// Version carried in the beacon, the video header and `Hello`. Bump on any wire change.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 /// UDP port the PC broadcasts its beacon to.
 pub const BEACON_PORT: u16 = 47800;
 /// TCP port of annexd's control channel.

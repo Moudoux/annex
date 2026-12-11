@@ -149,12 +149,14 @@ PC (annexd)                                          Surface (annex)
     1252 B (1280 with IP/UDP): never fragments. Max frame 2 MiB (the Surface's bitstream buffer).
   - Fragment `i` is bytes `[i * 1200, ...)` of the frame, so the receiver writes it straight
     into place (on the Surface: the bitstream GEM buffer).
-  - Keep-alive after 1 s without a frame, then every 1 s: names the last frame sent, so a
-    frame lost entirely before a pause is noticed.
-  - Receiver: at most two frames pending; a packet of a third frame, or 25 ms without a packet,
-    declares the oldest lost (one frame of reordering tolerated). Frames go out in order; a
-    P-frame only if the one before it went out; a complete keyframe supersedes older pending
-    frames. Frame numbers start at 0 each session.
+  - Keep-alive 10 ms after a frame that nothing follows, then every 1 s: names the last frame
+    sent, so a frame lost entirely before a pause is noticed (and requested) quickly.
+  - Receiver (from the NACK work, 2026-12-11): at most four frames pending; a packet of a
+    fifth, giving up on one of its datagrams (60 ms after it went missing), or 70 ms without
+    a packet declares the oldest lost. Frames go out in order; a P-frame only if the one
+    before it went out; a complete P-frame after never-seen frames waits while datagrams
+    before it are still requested; a complete keyframe supersedes older pending frames.
+    Frame numbers start at 0 each session.
   - M2 nonces: one Noise key per direction for both channels; snow's stateless transport with
     TCP nonces counting from 0 and UDP nonces `2^63 + counter`, so they never collide.
   - snow's transport can't authenticate associated data, so the outer `kind` is repeated in the
@@ -167,11 +169,27 @@ PC (annexd)                                          Surface (annex)
   annexd skips it if a newer keyframe went out < 500 ms ago, and forces at most one per 500 ms.
 - Control channel (TCP): `u16` length + body (one Noise message from M2), body = type byte +
   fixed fields: Hello (version, UDP port), Welcome (session, 1366, 768), KeyframeRequest,
-  Ping/Pong (viewer every 1 s; Pong carries the PC clock for the offset), Bye (reason). Either
+  Ping/Pong (viewer every 1 s; Pong carries the PC clock for the offset), Bye (reason),
+  Nack (ranges of datagram counters; from PROTOCOL_VERSION 3). Either
   side drops the session after 3 s of silence. One viewer at a time; others get Bye(Busy).
-- **Loss strategy (decided 2026-12-11, after M2): NACK + retransmit** of missing fragments
-  (the PC keeps the last few frames' datagrams; Wi-Fi RTT is a few ms), with the keyframe
-  re-request as fallback; intra refresh only if bursts still break the budget.
+- **Loss strategy (decided 2026-12-11, after M2; built the same day): NACK + retransmit** of
+  missing datagrams, with the keyframe re-request as fallback; intra refresh only if bursts
+  still break the budget. `annex-proto` `nack.rs` (viewer), `retransmit.rs` (PC):
+  - Datagrams are named by counter: counters are consecutive, and a frame's datagrams
+    have consecutive counters, so fragment `i` of a frame is `counter(j) + i - j`.
+  - The viewer asks at once when a gap in the counters shows, and for an incomplete frame's
+    tail after 2 ms without a datagram of it (pacing sends a group every ~0.26 ms). It asks
+    again every `clamp(2 * rtt + 2 ms, 4, 20 ms)` and gives up 60 ms after the datagram went
+    missing (the frame is lost; keyframe request). A gap of more than 256 datagrams is an
+    outage: given up at once, never requested.
+  - `Nack` on the control channel (TCP; reliable, already encrypted, no new port): 1-32
+    ranges of `first counter u64, len u16`. Plan B if TCP's tail-loss probe hurts on Wi-Fi:
+    a UDP NACK.
+  - The PC keeps the last 16 frames' sealed datagrams (at most 2 MiB) and the last 4
+    keep-alives, and resends the same bytes: the viewer's replay window accepts a counter it
+    never saw, and drops the second copy if the original was only late. At most 256
+    datagrams per `Nack`. Retransmits are paced and go out before the rest of the frame
+    being sent.
 - Loss (M1 behaviour): a frame with a missing packet is dropped. The Surface asks for a fresh keyframe on
   the control channel (rate-limited to 2/s). Plan B if keyframes are too big for Wi-Fi
   bursts: NVENC intra refresh (whole picture refreshed over ~0.5 s, no big I-frames). It
@@ -380,7 +398,9 @@ user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
 - Wi-Fi power save: can the app turn it off without root?
 - Wi-Fi loss bursts (10-100 ms, ~every 30 s on 5 GHz, M0.1): cause (AP scanning? RF?) and
   how to stay within "< 1 dropped frame per 10 s" (fix the cause, retransmit on NACK, or
-  accept them as the exception).
+  accept them as the exception). NACK built 2026-12-11: in simulation, bursts up to ~150 ms
+  (< 256 datagrams) are repaired without a keyframe, the frames shown that much later;
+  measure on the real Wi-Fi in M3.
 - ~~Decoder CPU: ~9 ms of kernel time per frame in tegra_vde (M0.2)~~ Cache maintenance on
   the MMAP capture and bitstream buffers. Tegra GEM dmabufs on both queues: ~0.9 ms/frame,
   116 fps max, bit-exact (M0.3, 2026-12-10).
@@ -390,7 +410,9 @@ user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
   so one frame is skipped or repeated every ~1-2 min. Within budget; annex needs a rule for it
   (skip the oldest when two frames wait, repeat when none) and counts it in `--stats`.
 - Should the Type Cover's keyboard and touchpad also be forwarded? (Not in scope now.)
-- ~~**Cost of a lost frame**~~ decided 2026-12-11: NACK + retransmit (4.2). Was (M1, 2026-12-11): with an infinite GOP every loss freezes the
+- ~~**Cost of a lost frame**~~ decided 2026-12-11: NACK + retransmit (4.2); built the same
+  day: at 0.5 % random loss on loopback, 60.0 fps, 0 frames lost, 0 keyframe requests
+  (next-session.md "NACK"). Was (M1, 2026-12-11): with an infinite GOP every loss freezes the
   picture until a keyframe; a lost keyframe (57-73 packets) waits out the 500 ms limit. With
   0.5 % random datagram loss on loopback the viewer showed 12-31 fps. Candidates: NACK +
   retransmit of missing fragments (RTT is ~0.1 ms on loopback, a few ms on Wi-Fi), a shorter

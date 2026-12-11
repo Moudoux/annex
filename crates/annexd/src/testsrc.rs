@@ -15,7 +15,8 @@ use tracing::info;
 
 use crate::Result;
 use crate::clock::now_us;
-use crate::encode::{EncodedFrame, Encoder};
+use crate::encode::Encoder;
+use crate::sender::Input;
 
 pub struct TestSource {
     stop: Arc<AtomicBool>,
@@ -34,7 +35,7 @@ impl TestSource {
         width: u16,
         height: u16,
         force_key: Arc<AtomicBool>,
-        out: SyncSender<EncodedFrame>,
+        out: SyncSender<Input>,
         on_error: impl FnOnce(String) + Send + 'static,
     ) -> Result<Self> {
         let (w, h) = (usize::from(width), usize::from(height));
@@ -82,7 +83,7 @@ impl TestSource {
                     let key = force_key.swap(false, Ordering::AcqRel);
                     match encoder.encode(picture, w * 4, now_us(), key) {
                         Ok(Some(f)) => {
-                            if out.send(f).is_err() {
+                            if out.send(Input::Frame(f)).is_err() {
                                 return;
                             }
                         }

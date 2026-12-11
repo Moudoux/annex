@@ -4,10 +4,11 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use annex_proto::control::CounterRange;
 use annex_proto::keyframe::Gate;
 use annex_proto::noise::Link;
 use annex_proto::{HEIGHT, WIDTH};
@@ -18,7 +19,7 @@ use crate::capture::Capture;
 use crate::clock::now_us;
 use crate::encode::Encoder;
 use crate::screencast::VirtualOutput;
-use crate::sender;
+use crate::sender::{self, Input};
 use crate::testsrc::TestSource;
 
 pub struct Pipeline {
@@ -26,6 +27,8 @@ pub struct Pipeline {
     capture: Option<Capture>,
     test: Option<TestSource>,
     sender: Option<JoinHandle<()>>,
+    /// For NACKs; dropped before joining the sender, which ends when all senders are gone.
+    input: Option<SyncSender<Input>>,
     force_key: Arc<AtomicBool>,
     gate: Arc<Mutex<Gate>>,
 }
@@ -59,8 +62,9 @@ impl Pipeline {
         })?;
         socket.connect(dest)?;
         let gate = Arc::new(Mutex::new(Gate::default()));
-        // A few frames of slack; the sender needs at most ~4 ms per frame.
-        let (tx, rx) = sync_channel(4);
+        // A few frames of slack (the sender needs at most ~4 ms per frame), plus NACKs.
+        let (tx, rx) = sync_channel(8);
+        let input = tx.clone();
         let g = gate.clone();
         let sender = std::thread::Builder::new()
             .name("sender".into())
@@ -102,6 +106,7 @@ impl Pipeline {
             capture,
             test,
             sender: Some(sender),
+            input: Some(input),
             force_key,
             gate,
         })
@@ -116,6 +121,14 @@ impl Pipeline {
         yes
     }
 
+    /// The viewer is missing these datagrams. Returns false if the sender is too far
+    /// behind to take it (the viewer asks again).
+    pub fn nack(&self, ranges: Vec<CounterRange>) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|i| i.try_send(Input::Nack(ranges)).is_ok())
+    }
+
     /// Blocking: stops capture (which ends the sender), then removes the monitor.
     pub fn stop(mut self) {
         self.shutdown();
@@ -128,6 +141,7 @@ impl Pipeline {
         if let Some(t) = self.test.take() {
             t.stop();
         }
+        self.input = None;
         if let Some(s) = self.sender.take() {
             let _ = s.join();
         }

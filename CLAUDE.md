@@ -12,13 +12,15 @@ has the current state.
 
 Cargo workspace (PLAN.md section 5):
 - `crates/annex-proto`: wire format (video datagrams, control messages, beacon), packetiser,
-  reassembler, pacing, keyframe policy, Noise handshake + pairing code + sealing (`noise.rs`),
-  replay window. No I/O, all unit tested; must stay buildable for armv7.
+  reassembler, NACK tracker (`nack.rs`) and the PC's retransmit history (`retransmit.rs`),
+  pacing, keyframe policy, Noise handshake + pairing code + sealing (`noise.rs`), replay
+  window. No I/O, all unit tested (`tests/loss_sim.rs`: end-to-end loss simulation); must
+  stay buildable for armv7.
 - `crates/annex-keys`: key store (`~/.local/state/<app>/`: `key`, `peers`, secrets). std only,
   armv7 too.
 - `crates/annexd`: PC daemon. `screencast.rs` (zkde virtual output), `capture.rs` (PipeWire,
   encodes in the process callback), `encode.rs` (NVENC settings), `sender.rs` (packetise, pace,
-  keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
+  answer NACKs, keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
   notification), `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.

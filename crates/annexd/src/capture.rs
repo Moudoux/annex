@@ -19,7 +19,8 @@ use tracing::{debug, info};
 
 use crate::Result;
 use crate::clock::now_us;
-use crate::encode::{EncodedFrame, Encoder};
+use crate::encode::Encoder;
+use crate::sender::Input;
 
 pub struct Capture {
     quit: pw::channel::Sender<()>,
@@ -35,7 +36,7 @@ impl Capture {
         width: u16,
         height: u16,
         force_key: Arc<AtomicBool>,
-        out: SyncSender<EncodedFrame>,
+        out: SyncSender<Input>,
         on_error: impl FnOnce(String) + Send + 'static,
     ) -> Result<Self> {
         let (quit, quit_rx) = pw::channel::channel::<()>();
@@ -76,7 +77,7 @@ struct Data {
     height: u32,
     format_ok: bool,
     force_key: Arc<AtomicBool>,
-    out: SyncSender<EncodedFrame>,
+    out: SyncSender<Input>,
     /// Set on failure; the main loop quits and `run` returns it.
     error: Rc<RefCell<Option<String>>>,
     counts: Counts,
@@ -118,7 +119,7 @@ fn run(
     width: u16,
     height: u16,
     force_key: Arc<AtomicBool>,
-    out: SyncSender<EncodedFrame>,
+    out: SyncSender<Input>,
     quit_rx: pw::channel::Receiver<()>,
 ) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -229,7 +230,7 @@ fn run(
             match d.encoder.encode(pixels, stride, capture_us, key) {
                 Ok(Some(f)) => {
                     d.counts.encoded += 1;
-                    if d.out.send(f).is_err() {
+                    if d.out.send(Input::Frame(f)).is_err() {
                         ml_err2.quit(); // sender gone: session over
                     }
                 }

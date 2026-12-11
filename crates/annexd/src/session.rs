@@ -287,6 +287,11 @@ async fn stream_video(
                         let sent = pipeline.request_keyframe(last_good);
                         debug!(?last_good, sent, "keyframe request");
                     }
+                    Some(Message::Nack { ranges }) => {
+                        if !pipeline.nack(ranges) {
+                            debug!("nack dropped: sender busy");
+                        }
+                    }
                     Some(Message::Touch { contacts, .. }) => shared.input.touch(contacts),
                     Some(Message::Bye { reason }) => {
                         debug!(?reason, "viewer said bye");

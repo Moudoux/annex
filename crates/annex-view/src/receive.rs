@@ -1,5 +1,5 @@
 //! The receive thread: UDP -> decrypt + replay check -> reassembly -> FFmpeg software decode -> window mailbox.
-//! Also sends pings and keyframe requests, and logs statistics every 5 s.
+//! Also sends pings, NACKs and keyframe requests, and logs statistics every 5 s.
 
 use std::fs::File;
 use std::io::Write;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use annex_proto::control::{Message, PING_INTERVAL_US};
 use annex_proto::keyframe::Requester;
+use annex_proto::nack::Stats as NStats;
 use annex_proto::noise::Link;
 use annex_proto::reassembly::{Reassembler, Stats as RStats};
 use annex_proto::replay::ReplayWindow;
@@ -90,12 +91,31 @@ struct Stats {
     replayed: u64,
     decode_us: Vec<u32>,
     latency_us: Vec<u32>,
+    /// capture -> decoded of frames that waited for a retransmit.
+    repaired_latency_us: Vec<u32>,
+    nacks: u64,
     last: RStats,
+    last_nack: NStats,
 }
 
 impl Stats {
-    fn log(&mut self, r: &RStats, secs: f64, rtt_us: Option<u64>) {
+    fn log(&mut self, r: &RStats, n: &NStats, secs: f64, rtt_us: Option<u64>) {
         let d = |a: u64, b: u64| a - b;
+        let ln = self.last_nack;
+        info!(
+            "nacks {}: datagrams missing {} retried {} recovered {} abandoned {} (outages {}); frames repaired {}, \
+             capture->decoded p50 {} p99 {} max {} us",
+            self.nacks,
+            d(n.missing, ln.missing),
+            d(n.retries, ln.retries),
+            d(n.recovered, ln.recovered),
+            d(n.abandoned, ln.abandoned),
+            d(n.outages, ln.outages),
+            d(r.repaired, self.last.repaired),
+            pct(&mut self.repaired_latency_us, 50),
+            pct(&mut self.repaired_latency_us, 99),
+            pct(&mut self.repaired_latency_us, 100),
+        );
         info!(
             "{:.1} fps; packets {} dup {} late {} stale {} invalid {} unauthenticated {} replayed {}; frames lost {} skipped {} \
              keyframes {} requested {}; decode p50 {} p99 {} us; capture->decoded p50 {} p99 {} max {} us; rtt {}",
@@ -120,6 +140,7 @@ impl Stats {
         );
         *self = Stats {
             last: *r,
+            last_nack: *n,
             ..Stats::default()
         };
     }
@@ -194,6 +215,7 @@ pub fn run(
     let mut stats_since = Instant::now();
     let mut next_ping = 0u64;
     let mut loss = LossSim::from_env();
+    let mut ranges = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
         let now = now_us();
@@ -225,7 +247,10 @@ pub fn run(
             Err(e) => return Err(e.into()),
         }
         reasm.poll(now_us());
-        let offset = clock.lock().unwrap().map_or(0, |(off, _)| off);
+        let (offset, rtt) = clock.lock().unwrap().unwrap_or((0, 0));
+        if rtt > 0 {
+            reasm.set_rtt(rtt);
+        }
         while let Some(f) = reasm.pop() {
             if let Some(d) = dump.as_mut() {
                 d.write_all(f.data)?;
@@ -235,13 +260,21 @@ pub fn run(
             stats.decode_us.push(t0.elapsed().as_micros() as u32);
             // Capture time on our clock (the offset is ~0 on the same machine).
             let capture_local = (f.capture_us as i64 - offset).max(0) as u64;
-            stats
-                .latency_us
-                .push(now_us().saturating_sub(capture_local) as u32);
+            let latency = now_us().saturating_sub(capture_local) as u32;
+            stats.latency_us.push(latency);
+            if f.repaired {
+                stats.repaired_latency_us.push(latency);
+            }
             if got && let Some(s) = &sink {
                 picture.capture_local_us = capture_local;
                 s.push(std::mem::take(&mut picture));
             }
+        }
+        while reasm.nacks(now_us(), &mut ranges) {
+            stats.nacks += 1;
+            control.send(Message::Nack {
+                ranges: std::mem::take(&mut ranges),
+            });
         }
         if requester.poll(reasm.needs_keyframe(), now_us()) {
             stats.keyframe_requests += 1;
@@ -251,7 +284,12 @@ pub fn run(
         }
         if stats_since.elapsed() >= STATS_EVERY {
             let rtt = clock.lock().unwrap().map(|(_, rtt)| rtt);
-            stats.log(&reasm.stats, stats_since.elapsed().as_secs_f64(), rtt);
+            stats.log(
+                &reasm.stats,
+                &reasm.nack_stats(),
+                stats_since.elapsed().as_secs_f64(),
+                rtt,
+            );
             stats_since = Instant::now();
         }
     }

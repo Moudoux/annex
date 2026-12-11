@@ -1,20 +1,21 @@
 # Next session
 
-Updated 2026-12-11 evening: **M2 done (uncommitted).** Noise XX with a pairing commitment, 4-digit code +
+Updated 2026-12-11 late evening: **NACK + retransmit built and measured (uncommitted)**: at 0.5 % random loss
+60.0 fps, 0 frames lost, 0 keyframe requests (M1: 12-31 fps); see "NACK" below. Next: M3.
+
+Before that, 2026-12-11 evening: **M2 done** (committed as `1d393ef`). Noise XX with a pairing commitment, 4-digit code +
 KDE notification Accept/Reject, keys in `~/.local/state/annex{,-view}/`, both channels encrypted, annexd on the LAN
 with a broadcast beacon, touch from `annex-view` injected through the portal + libei. Tested with the user at the
-desk (see "M2" below). M1 done the same day. Next: NACK + retransmit (decided), then M3.
+desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
 
 1. ~~Finish M1 at the desk~~ done 2026-12-11 (numbers under "M1").
-2. ~~M2~~ done 2026-12-11 (under "M2"); **not committed** (the user decides). Needs the arch-config changes
+2. ~~M2~~ done 2026-12-11 (under "M2"), committed (`1d393ef`). Needs the arch-config changes
    applied by the user before a device on the LAN can connect (nftables TCP 47801; OpenSnitch is inactive on the
    PC today, so its rule only matters if it is turned on).
-3. **Loss: NACK + retransmit** (decided 2026-12-11, PLAN 4.2): annexd keeps the last few frames' sealed
-   datagrams; the viewer asks for missing fragments by index on the control channel (or a small UDP NACK) as
-   soon as a gap shows; keyframe request stays the fallback. Design in annex-proto (pure), test with
-   `ANNEX_DROP_PCT` (M1 baseline at 0.5 %: 12-31 fps).
+3. ~~Loss: NACK + retransmit~~ done 2026-12-11 (under "NACK", design in PLAN 4.2); **not committed** (the
+   user decides). Real Wi-Fi bursts get measured with the Surface in M3.
 4. Then M3 (Surface app; decoder option (b) decided). Rotation (set explicitly at start) with M3/rotation work.
 
 Decided 2026-12-11 (user: "do what you recommend"): loss = NACK + retransmit; PC RSS budget < 300 MB while
@@ -46,6 +47,44 @@ Other open items:
   accepts TCP 47801 (annexd control) from the LAN; `arch/files/etc/opensnitchd/rules/allow-annex.json` allows
   annexd (`/usr/bin` and dev builds) and annex-view (dev builds) to 127.0.0.1, 192.168.1.x and
   255.255.255.255; `arch/security.task` comment updated. `nft -c` needs root: the user checks it.
+
+## NACK (2026-12-11, late evening)
+
+Design: PLAN 4.2 "Loss strategy" (proposed to and approved by the user, incl. the early keep-alive). Code:
+`annex-proto` `nack.rs` (viewer `Tracker`), `retransmit.rs` (PC `History`), `control.rs` `Nack` (type 9,
+PROTOCOL_VERSION 3), `reassembly.rs` (4 slots, waits for requested datagrams, give-up, tail rule, keep-alive
+verdict deferred while its gap is requested, `Frame::repaired`), `tests/loss_sim.rs` (event simulation: PC +
+lossy link with 2 ms one-way delay + viewer, one minute at 60 fps). annexd `sender.rs`: one input channel
+(`Input::Frame` from capture, `Input::Nack` via `Pipeline::nack` try_send from the session); NACKs are drained and
+answered before each frame and between its datagrams; keep-alive 10 ms after a frame nothing follows. annex-view
+sends `Nack` from `receive.rs`, RTT from Pong feeds the retry interval. `just check` green: 80 tests (annex-proto
+68 + 6 simulation, annex-keys 5, annexd 1); annex-proto/annex-keys check for armv7.
+
+**Simulation** (one minute, 3600 frames, OWD 2 ms): 0.5 % random: 3600 delivered, 0 keyframe requests, ~270
+datagrams resent, worst repaired frame 17 ms capture->hand-out; 2 %: 3600 delivered, 0 requests, worst 19 ms;
+bursts every 2 s of 10 / 20 / 40 ms: all delivered, 0 requests, worst 24 / 41 / 57 ms; 150 ms (~140
+datagrams, < 256): all delivered late (157 ms), 0 requests; 400 ms (outage): falls back to keyframes (29
+requests, 80 % delivered).
+
+**Loopback** (`just daemon-clip`, `ANNEX_PC=127.0.0.1 ANNEX_DROP_PCT=x annex-view --headless`, 5 s windows; logs
+`scratch/nack/`):
+
+| ANNEX_DROP_PCT | runs x windows | fps | lost / skipped | keyframe req. | missing / retried / abandoned per 5 s | capture->decoded p50 / p99 (all) | repaired frames p50 / p99 / max |
+|---|---|---|---|---|---|---|---|
+| 0 (same build) | 1 x 4 | 60.0 | 0 / 0 | 0 | 0 | 3.32-3.41 / 4.1-4.5 ms | - |
+| 0.5 | 3 x 4-6 | 60.0 every window | 0 / 0 | 0 | 14-26 / 0-1 / 0 | 3.22-3.52 / 4.1-7.2 ms | 3.2-3.6 / 3.5-7.3 / 3.7-15.5 ms |
+| 2 | 1 x 4 | 60.0 | 0 / 0 | 0 | 78-81 / 1-2 / 0 | 3.31-3.41 / 6.4-8.0 ms | 3.4 / 6.8-8.2 / 8.4 ms |
+
+M1 at 0.5 %: 12-31 fps, 17-20 frames lost per 5 s, 11-12 keyframe requests. annexd: answering a NACK p50 4 us,
+p99 9-14 us; 0 requests for datagrams no longer kept. The repaired-frame cost is ~RTT for a mid-frame gap and
+2 ms + RTT for a lost tail (loopback RTT 65-90 us). Baseline capture->decoded is ~0.4 ms above M1's clip runs
+(3.3 vs 2.8-3.0 ms; decode p50 1.25 vs 0.9-1.1 ms): not from NACK (same with 0 % loss), not investigated.
+
+Seen on the way: a viewer started right after the previous one exits gets `Bye(Busy)`: annexd notices the old
+session's end ~100 ms after the viewer exits. Old behaviour, not changed.
+
+Not done / next: real Wi-Fi bursts (M3, the Surface). TCP NACKs lost in a burst wait for TCP's tail-loss probe
+(~10 ms+); a UDP NACK is plan B if that shows. History memory: <= 2 MiB (16 frames).
 
 ## M2 (2026-12-11, evening, user at the desk)
 

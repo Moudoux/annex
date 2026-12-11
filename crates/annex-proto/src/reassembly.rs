@@ -1,27 +1,36 @@
-//! Rebuilding frames from video datagrams on the viewer.
+//! Rebuilding frames from video datagrams on the viewer, and asking for missing ones.
 //!
 //! The stream has an infinite GOP, so a P-frame decodes only if the frame before it did.
 //! Rules:
 //! - Each fragment is written at `index * MAX_PAYLOAD` of its frame's buffer.
-//! - At most two frames are pending. A packet of a third frame declares the oldest pending
-//!   frame lost (so one frame of reordering is tolerated); so does
-//!   [`LOSS_TIMEOUT_US`] without a packet for it.
+//! - Missing datagrams are requested again by counter ([`crate::nack`]): get the requests
+//!   with [`Reassembler::nacks`] and send them as `Nack`. A frame waits while its missing
+//!   datagrams may still come.
+//! - At most [`SLOTS`] frames are pending. A packet of one more frame declares the oldest
+//!   pending frame lost; so does giving up on one of its datagrams
+//!   ([`crate::nack::GIVE_UP_US`]), or [`LOSS_TIMEOUT_US`] without a packet for it.
 //! - Frames are handed out in order. A complete frame is handed out if it is a keyframe, or
-//!   if the frame before it was handed out and no keyframe is awaited. Otherwise it is
-//!   skipped, and the reassembler waits for a keyframe ([`Reassembler::needs_keyframe`]).
+//!   if the frame before it was handed out and no keyframe is awaited. A complete P-frame
+//!   after frames never seen waits while datagrams before it are still requested (they
+//!   may be those frames). Otherwise it is skipped, and the reassembler waits for a
+//!   keyframe ([`Reassembler::needs_keyframe`]).
 //! - A complete keyframe supersedes older pending frames.
 //! - A keep-alive names the last frame sent, so a frame lost entirely at the end of a burst
-//!   is noticed while nothing else is sent.
+//!   is noticed while nothing else is sent (once its datagrams are given up on).
 //!
 //! Usage: after each [`Reassembler::push`] or [`Reassembler::poll`], call
-//! [`Reassembler::pop`] until it returns `None`.
+//! [`Reassembler::pop`] until it returns `None`, then [`Reassembler::nacks`].
 
+use crate::control::CounterRange;
+use crate::nack::{self, TAIL_US, Tracker};
 use crate::video::{self, Kind, MAX_PAYLOAD, Packet};
 use crate::{Error, seq_after};
 
-/// A pending frame with no new packet for this long is lost. Pacing sends a whole frame
-/// within ~4 ms, so this is generous.
-pub const LOSS_TIMEOUT_US: u64 = 25_000;
+/// Frames pending at most: ~66 ms at 60 fps, room for a repair after a short burst.
+pub const SLOTS: usize = 4;
+/// A pending frame with no new packet for this long is lost. Only a safety net: the NACK
+/// tracker gives up first.
+pub const LOSS_TIMEOUT_US: u64 = 70_000;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
@@ -40,6 +49,8 @@ pub struct Stats {
     pub lost: u64,
     /// Complete frames dropped because a keyframe was awaited.
     pub skipped: u64,
+    /// Frames handed out that had to wait for a requested datagram.
+    pub repaired: u64,
 }
 
 /// A complete, decodable frame.
@@ -48,6 +59,8 @@ pub struct Frame<'a> {
     pub frame: u32,
     pub keyframe: bool,
     pub capture_us: u64,
+    /// One of its datagrams (or of a frame before it) was requested again.
+    pub repaired: bool,
     pub data: &'a [u8],
 }
 
@@ -55,12 +68,15 @@ pub struct Frame<'a> {
 struct Slot {
     active: bool,
     frame: u32,
+    /// Counter of fragment 0.
+    base: u64,
     count: u16,
     received: u16,
     have: Vec<u64>,
     key: bool,
     capture_us: u64,
     last_us: u64,
+    repaired: bool,
     len: usize,
     data: Vec<u8>,
 }
@@ -69,19 +85,36 @@ impl Slot {
     fn complete(&self) -> bool {
         self.active && self.received == self.count
     }
+
+    fn end(&self) -> u64 {
+        self.base + u64::from(self.count)
+    }
+
+    fn first_missing(&self) -> Option<u64> {
+        let (w, bits) = self
+            .have
+            .iter()
+            .enumerate()
+            .find(|(_, b)| **b != u64::MAX)?;
+        let i = w as u64 * 64 + u64::from(bits.trailing_ones());
+        (i < u64::from(self.count)).then_some(self.base + i)
+    }
 }
 
 #[derive(Debug)]
 pub struct Reassembler {
     session: u32,
-    slots: [Slot; 2],
+    slots: [Slot; SLOTS],
     /// Newest frame handed out, lost or skipped. Packets of frames up to it are late.
     /// Invariant: every pending frame is newer, so gaps can be counted by subtraction.
     finished: u32,
     last_delivered: Option<u32>,
     need_key: bool,
+    /// Last frame a keep-alive named, and the keep-alive's counter, until resolved.
+    announced: Option<(u32, u64)>,
     /// Slot handed out by the last `pop`, freed on the next call.
     handed: Option<usize>,
+    nack: Tracker,
     pub stats: Stats,
 }
 
@@ -95,7 +128,9 @@ impl Reassembler {
             finished: u32::MAX,
             last_delivered: None,
             need_key: true,
+            announced: None,
             handed: None,
+            nack: Tracker::default(),
             stats: Stats::default(),
         }
     }
@@ -114,7 +149,22 @@ impl Reassembler {
         self.last_delivered
     }
 
-    /// Feed one clear-text datagram (M1). Parse errors are counted and returned.
+    pub fn nack_stats(&self) -> nack::Stats {
+        self.nack.stats
+    }
+
+    /// The control channel's round trip, for the NACK retry interval.
+    pub fn set_rtt(&mut self, rtt_us: u64) {
+        self.nack.set_rtt(rtt_us);
+    }
+
+    /// Requests due now, appended to `out` (one `Nack`'s worth). Call after `poll`/`pop`;
+    /// returns whether anything was added.
+    pub fn nacks(&mut self, now_us: u64, out: &mut Vec<CounterRange>) -> bool {
+        self.nack.due(now_us, out)
+    }
+
+    /// Feed one clear-text datagram (tests). Parse errors are counted and returned.
     pub fn push(&mut self, datagram: &[u8], now_us: u64) -> Result<(), Error> {
         match video::parse(datagram) {
             Ok(p) => {
@@ -128,7 +178,7 @@ impl Reassembler {
         }
     }
 
-    /// Feed one parsed (and, from M2, decrypted) packet.
+    /// Feed one decrypted packet that passed the replay check.
     pub fn push_packet(&mut self, p: &Packet<'_>, now_us: u64) {
         self.release_handed();
         if p.outer.session != self.session {
@@ -136,32 +186,56 @@ impl Reassembler {
             return;
         }
         self.stats.packets += 1;
+        let recovered = self.nack.received(p.outer.counter, now_us);
         match p.outer.kind {
-            Kind::KeepAlive => self.keep_alive(p.inner.last_sent()),
-            Kind::Video => self.fragment(p, now_us),
+            Kind::KeepAlive => self.keep_alive(p.inner.last_sent(), p.outer.counter),
+            Kind::Video => self.fragment(p, recovered, now_us),
         }
     }
 
-    /// Declare pending frames lost after [`LOSS_TIMEOUT_US`] without a packet.
+    /// Time-driven work: tail detection, giving up on datagrams and frames.
     pub fn poll(&mut self, now_us: u64) {
         self.release_handed();
+        self.nack.expire(now_us);
+        // The newest frame gone quiet before its last datagram: its tail is missing. (An
+        // older frame's missing tail shows as a gap before the newer frame's datagrams.)
+        if let Some(i) = self.newest() {
+            let s = &self.slots[i];
+            if !s.complete() && now_us.saturating_sub(s.last_us) >= TAIL_US {
+                self.nack.expect(s.end(), now_us);
+            }
+        }
         // Oldest first, so `finished` stays older than every pending frame. A complete
         // oldest frame is `pop`'s to resolve.
         while let Some(i) = self.oldest() {
             let s = &self.slots[i];
-            if s.complete() || now_us.saturating_sub(s.last_us) < LOSS_TIMEOUT_US {
+            if s.complete() {
+                break;
+            }
+            let gave_up = s.first_missing().is_some_and(|c| self.nack.is_abandoned(c));
+            if !gave_up && now_us.saturating_sub(s.last_us) < LOSS_TIMEOUT_US {
                 break;
             }
             self.lose(i);
         }
+        self.resolve_announced();
     }
 
-    /// When the oldest pending frame times out, if any (for the caller's poll timeout).
+    /// When `poll` next has something to do, if anything (for the caller's poll timeout).
     pub fn deadline_us(&self) -> Option<u64> {
-        self.slots
-            .iter()
-            .filter(|s| s.active && !s.complete())
-            .map(|s| s.last_us + LOSS_TIMEOUT_US)
+        let safety = self
+            .oldest()
+            .map(|i| &self.slots[i])
+            .filter(|s| !s.complete())
+            .map(|s| s.last_us + LOSS_TIMEOUT_US);
+        let tail = self
+            .newest()
+            .map(|i| &self.slots[i])
+            .filter(|s| !s.complete() && s.end() > self.nack.next_expected())
+            .map(|s| s.last_us + TAIL_US);
+        [safety, tail, self.nack.deadline_us()]
+            .into_iter()
+            .flatten()
             .min()
     }
 
@@ -170,19 +244,21 @@ impl Reassembler {
         self.release_handed();
         loop {
             let oldest = self.oldest()?;
-            if !self.slots[oldest].complete() {
+            let s = &self.slots[oldest];
+            let gap = s.frame.wrapping_sub(self.finished).wrapping_sub(1);
+            let waiting =
+                !s.complete() || (gap > 0 && !s.key && self.nack.outstanding_below(s.base));
+            if waiting {
                 // A complete keyframe behind it makes waiting pointless.
-                let other = 1 - oldest;
-                if self.slots[other].complete() && self.slots[other].key {
+                if self.slots.iter().any(|t| t.complete() && t.key) {
                     self.lose(oldest);
                     continue;
                 }
                 return None;
             }
-            let frame = self.slots[oldest].frame;
-            let key = self.slots[oldest].key;
+            let frame = s.frame;
+            let key = s.key;
             // Frames between the last finished one and this one were never seen.
-            let gap = frame.wrapping_sub(self.finished).wrapping_sub(1);
             if gap > 0 {
                 self.stats.lost += u64::from(gap);
                 self.need_key = true;
@@ -200,12 +276,14 @@ impl Reassembler {
             self.last_delivered = Some(frame);
             self.stats.delivered += 1;
             self.stats.keyframes += u64::from(key);
-            self.handed = Some(oldest);
             let s = &self.slots[oldest];
+            self.stats.repaired += u64::from(s.repaired);
+            self.handed = Some(oldest);
             return Some(Frame {
                 frame,
                 keyframe: key,
                 capture_us: s.capture_us,
+                repaired: s.repaired,
                 data: &s.data[..s.len],
             });
         }
@@ -222,16 +300,22 @@ impl Reassembler {
     }
 
     fn oldest(&self) -> Option<usize> {
-        match (self.slots[0].active, self.slots[1].active) {
-            (false, false) => None,
-            (true, false) => Some(0),
-            (false, true) => Some(1),
-            (true, true) => Some(if seq_after(self.slots[0].frame, self.slots[1].frame) {
-                1
-            } else {
-                0
-            }),
+        self.extreme(|a, b| seq_after(b, a))
+    }
+
+    fn newest(&self) -> Option<usize> {
+        self.extreme(seq_after)
+    }
+
+    /// The active slot `better` prefers over all others.
+    fn extreme(&self, better: impl Fn(u32, u32) -> bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.active && best.is_none_or(|b| better(s.frame, self.slots[b].frame)) {
+                best = Some(i);
+            }
         }
+        best
     }
 
     /// Declare the oldest pending frame lost, with any never-seen frames before it.
@@ -244,18 +328,40 @@ impl Reassembler {
         self.finished = frame;
     }
 
-    fn keep_alive(&mut self, last_sent: Option<u32>) {
-        let Some(last) = last_sent else { return };
-        if self.slots.iter().any(|s| s.active) || self.is_finished(last) {
-            return; // pending frames are resolved by `pop` and timeouts
+    fn keep_alive(&mut self, last_sent: Option<u32>, counter: u64) {
+        if let Some(last) = last_sent
+            && !self.is_finished(last)
+        {
+            self.announced = Some((last, counter));
+            self.resolve_announced();
         }
+    }
+
+    /// A keep-alive named a frame not finished yet: once nothing is pending and nothing
+    /// before the keep-alive is still requested, that frame and those before it are lost.
+    fn resolve_announced(&mut self) {
+        let Some((last, counter)) = self.announced else {
+            return;
+        };
+        if self.is_finished(last) {
+            self.announced = None;
+            return;
+        }
+        if self.slots.iter().any(|s| s.active) || self.nack.outstanding_below(counter) {
+            return;
+        }
+        self.announced = None;
         self.stats.lost += u64::from(last.wrapping_sub(self.finished));
         self.need_key = true;
         self.finished = last;
     }
 
-    fn fragment(&mut self, p: &Packet<'_>, now_us: u64) {
+    fn fragment(&mut self, p: &Packet<'_>, recovered: bool, now_us: u64) {
         let inner = &p.inner;
+        let Some(base) = p.outer.counter.checked_sub(u64::from(inner.index)) else {
+            self.stats.invalid += 1;
+            return;
+        };
         if self.is_finished(inner.frame) {
             self.stats.late += 1;
             return;
@@ -267,7 +373,7 @@ impl Reassembler {
         {
             Some(i) => {
                 let s = &self.slots[i];
-                if s.count != inner.count || s.key != inner.keyframe() {
+                if s.count != inner.count || s.key != inner.keyframe() || s.base != base {
                     self.stats.invalid += 1;
                     return;
                 }
@@ -277,7 +383,7 @@ impl Reassembler {
                 let i = match self.slots.iter().position(|s| !s.active) {
                     Some(i) => i,
                     None => {
-                        let oldest = self.oldest().expect("both slots active");
+                        let oldest = self.oldest().expect("all slots active");
                         if seq_after(self.slots[oldest].frame, inner.frame) {
                             self.stats.late += 1; // older than everything pending
                             return;
@@ -289,12 +395,19 @@ impl Reassembler {
                 let s = &mut self.slots[i];
                 s.active = true;
                 s.frame = inner.frame;
+                s.base = base;
                 s.count = inner.count;
                 s.received = 0;
                 s.have.clear();
                 s.have.resize(usize::from(inner.count).div_ceil(64), 0);
+                // Bits past the last fragment count as present, for `first_missing`.
+                let tail = usize::from(inner.count) % 64;
+                if tail != 0 {
+                    *s.have.last_mut().expect("count > 0") = !0 << tail;
+                }
                 s.key = inner.keyframe();
                 s.capture_us = inner.capture_us;
+                s.repaired = false;
                 s.len = 0;
                 let need = usize::from(inner.count) * MAX_PAYLOAD;
                 if s.data.len() < need {
@@ -303,6 +416,8 @@ impl Reassembler {
                 i
             }
         };
+        // A retransmit, or arriving while something before it is requested: the frame waits.
+        let requested = recovered || self.nack.outstanding_below(p.outer.counter);
         let s = &mut self.slots[i];
         let idx = usize::from(inner.index);
         let bit = 1u64 << (idx % 64);
@@ -318,12 +433,14 @@ impl Reassembler {
         }
         s.received += 1;
         s.last_us = now_us;
+        s.repaired |= requested;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nack::GIVE_UP_US;
     use crate::video::Packetiser;
 
     const SESSION: u32 = 42;
@@ -342,13 +459,13 @@ mod tests {
         /// Datagrams of the next frame: `len` bytes whose content encodes the frame number.
         fn frame(&mut self, len: usize, key: bool) -> (u32, Vec<Vec<u8>>) {
             let n = self.p.next_frame();
-            let data: Vec<u8> = (0..len)
-                .map(|i| (i as u32 ^ n.wrapping_mul(2_654_435_761)) as u8)
-                .collect();
+            let data = expected(n, len);
             let mut out = Vec::new();
-            self.p
+            let (_, count) = self
+                .p
                 .frame(&data, key, u64::from(n) * 16_667, &mut out)
                 .unwrap();
+            out.truncate(count);
             (n, out)
         }
 
@@ -363,6 +480,10 @@ mod tests {
         (0..len)
             .map(|i| (i as u32 ^ n.wrapping_mul(2_654_435_761)) as u8)
             .collect()
+    }
+
+    fn counter(d: &[u8]) -> u64 {
+        video::parse(d).unwrap().outer.counter
     }
 
     fn push_all(r: &mut Reassembler, dgs: &[Vec<u8>], now: u64) {
@@ -387,6 +508,12 @@ mod tests {
         got
     }
 
+    fn nacks(r: &mut Reassembler, now: u64) -> Vec<(u64, u16)> {
+        let mut out = Vec::new();
+        r.nacks(now, &mut out);
+        out.iter().map(|c| (c.first, c.len)).collect()
+    }
+
     #[test]
     fn in_order_stream() {
         let mut s = Sender::new();
@@ -402,6 +529,7 @@ mod tests {
         assert_eq!(got, (0..10).collect::<Vec<_>>());
         assert!(!r.needs_keyframe());
         assert_eq!(r.last_good(), Some(9));
+        assert_eq!(nacks(&mut r, 0), vec![]);
         assert_eq!(
             (r.stats.delivered, r.stats.keyframes, r.stats.lost),
             (10, 1, 0)
@@ -453,10 +581,14 @@ mod tests {
         assert_eq!(r.pop(), None, "frame 1 waits for frame 0");
         r.push(&d0[2], 0).unwrap();
         assert_eq!(drain(&mut r, &|_| 3000), vec![0, 1]);
+        assert_eq!(
+            r.stats.repaired, 2,
+            "both waited for the overtaken fragment"
+        );
     }
 
     #[test]
-    fn lost_fragment_needs_keyframe() {
+    fn lost_fragment_is_requested_and_repaired() {
         let mut s = Sender::new();
         let mut r = Reassembler::new(SESSION);
         let lens = |_| 4000;
@@ -464,27 +596,72 @@ mod tests {
         push_all(&mut r, &d, 0);
         assert_eq!(drain(&mut r, &lens), vec![0]);
         let (_, d1) = s.frame(4000, false);
-        push_all(&mut r, &d1[1..], 0); // first fragment lost
+        push_all(&mut r, &d1[1..], 1_000); // first fragment lost
         let (_, d2) = s.frame(4000, false);
-        push_all(&mut r, &d2, 0);
-        assert_eq!(
-            drain(&mut r, &lens),
-            Vec::<u32>::new(),
-            "frame 2 waits behind frame 1"
-        );
-        assert!(!r.needs_keyframe(), "frame 1 may still complete");
+        push_all(&mut r, &d2, 1_000);
         let (_, d3) = s.frame(4000, false);
-        push_all(&mut r, &d3, 0); // third pending frame: frame 1 is lost
+        push_all(&mut r, &d3, 1_000);
+        r.poll(1_000);
+        assert_eq!(drain(&mut r, &lens), Vec::<u32>::new(), "all wait");
+        assert_eq!(nacks(&mut r, 1_000), vec![(counter(&d1[0]), 1)]);
+        assert!(!r.needs_keyframe());
+        r.push(&d1[0], 2_000).unwrap(); // the retransmit
+        r.poll(2_000);
+        assert_eq!(drain(&mut r, &lens), vec![1, 2, 3]);
+        assert_eq!(nacks(&mut r, 100_000), vec![]);
+        assert_eq!((r.stats.lost, r.stats.skipped, r.stats.repaired), (0, 0, 3));
+        assert_eq!(r.nack_stats().recovered, 1);
+    }
+
+    #[test]
+    fn abandoned_fragment_needs_keyframe() {
+        let mut s = Sender::new();
+        let mut r = Reassembler::new(SESSION);
+        let lens = |_| 4000;
+        let (_, d) = s.frame(4000, true);
+        push_all(&mut r, &d, 0);
+        drain(&mut r, &lens);
+        let (_, d1) = s.frame(4000, false);
+        push_all(&mut r, &d1[1..], 1_000);
+        let (_, d2) = s.frame(4000, false);
+        push_all(&mut r, &d2, 1_000);
+        r.poll(1_000 + GIVE_UP_US - 1);
+        assert_eq!(drain(&mut r, &lens), Vec::<u32>::new());
+        assert!(!r.needs_keyframe());
+        r.poll(1_000 + GIVE_UP_US);
         assert_eq!(drain(&mut r, &lens), Vec::<u32>::new());
         assert!(r.needs_keyframe());
         assert_eq!(r.last_good(), Some(0));
-        assert_eq!((r.stats.lost, r.stats.skipped), (1, 2));
+        assert_eq!((r.stats.lost, r.stats.skipped), (1, 1));
         let (k, d) = s.frame(4000, true);
-        push_all(&mut r, &d, 0);
+        push_all(&mut r, &d, 70_000);
         assert_eq!(drain(&mut r, &lens), vec![k]);
         let (n, d) = s.frame(4000, false);
-        push_all(&mut r, &d, 0);
+        push_all(&mut r, &d, 70_000);
         assert_eq!(drain(&mut r, &lens), vec![n]);
+    }
+
+    #[test]
+    fn one_frame_too_many_pushes_the_oldest_out() {
+        let mut s = Sender::new();
+        let mut r = Reassembler::new(SESSION);
+        let lens = |_| 2000;
+        let (_, d) = s.frame(2000, true);
+        push_all(&mut r, &d, 0);
+        drain(&mut r, &lens);
+        let (_, d1) = s.frame(2000, false);
+        push_all(&mut r, &d1[1..], 0);
+        for _ in 0..SLOTS - 1 {
+            let (_, d) = s.frame(2000, false);
+            push_all(&mut r, &d, 0);
+        }
+        assert_eq!(drain(&mut r, &lens), Vec::<u32>::new());
+        assert!(!r.needs_keyframe());
+        let (_, d) = s.frame(2000, false);
+        push_all(&mut r, &d, 0);
+        assert_eq!(drain(&mut r, &lens), Vec::<u32>::new());
+        assert!(r.needs_keyframe());
+        assert_eq!((r.stats.lost, r.stats.skipped), (1, SLOTS as u64));
     }
 
     #[test]
@@ -504,7 +681,25 @@ mod tests {
     }
 
     #[test]
-    fn timeout_declares_loss() {
+    fn quiet_frame_has_its_tail_requested() {
+        let mut s = Sender::new();
+        let mut r = Reassembler::new(SESSION);
+        let (_, d0) = s.frame(4000, true);
+        push_all(&mut r, &d0, 0);
+        drain(&mut r, &|_| 4000);
+        let (_, d1) = s.frame(4000, false);
+        push_all(&mut r, &d1[..2], 1_000); // last two lost, nothing follows
+        assert_eq!(r.deadline_us(), Some(1_000 + TAIL_US));
+        r.poll(1_000 + TAIL_US - 1);
+        assert_eq!(nacks(&mut r, 1_000 + TAIL_US - 1), vec![]);
+        r.poll(1_000 + TAIL_US);
+        assert_eq!(nacks(&mut r, 1_000 + TAIL_US), vec![(counter(&d1[2]), 2)]);
+        push_all(&mut r, &d1[2..], 4_000);
+        assert_eq!(drain(&mut r, &|_| 4000), vec![1]);
+    }
+
+    #[test]
+    fn quiet_frame_given_up_is_lost() {
         let mut s = Sender::new();
         let mut r = Reassembler::new(SESSION);
         let (_, d0) = s.frame(4000, true);
@@ -512,17 +707,31 @@ mod tests {
         drain(&mut r, &|_| 4000);
         let (_, d1) = s.frame(4000, false);
         push_all(&mut r, &d1[..3], 1_000);
-        assert_eq!(r.deadline_us(), Some(1_000 + LOSS_TIMEOUT_US));
-        r.poll(1_000 + LOSS_TIMEOUT_US - 1);
-        assert!(!r.needs_keyframe());
-        r.poll(1_000 + LOSS_TIMEOUT_US);
+        let t_tail = 1_000 + TAIL_US;
+        r.poll(t_tail);
+        r.poll(t_tail + GIVE_UP_US);
         assert!(r.needs_keyframe());
         assert_eq!(r.deadline_us(), None);
         assert_eq!(r.stats.lost, 1);
         // Its last fragment arriving now is late.
-        r.push(&d1[3], 30_000).unwrap();
+        r.push(&d1[3], t_tail + GIVE_UP_US + 1).unwrap();
         assert_eq!(r.pop(), None);
         assert_eq!(r.stats.late, 1);
+    }
+
+    #[test]
+    fn safety_timeout_without_tracker() {
+        let mut s = Sender::new();
+        let mut r = Reassembler::new(SESSION);
+        let (_, d0) = s.frame(4000, true);
+        push_all(&mut r, &d0, 0);
+        drain(&mut r, &|_| 4000);
+        let (_, d1) = s.frame(4000, false);
+        push_all(&mut r, &d1[..3], 1_000);
+        // Never polled during the tail window: the safety net still declares it lost.
+        r.poll(1_000 + LOSS_TIMEOUT_US);
+        assert!(r.needs_keyframe());
+        assert_eq!(r.stats.lost, 1);
     }
 
     #[test]
@@ -532,11 +741,32 @@ mod tests {
         let (_, d0) = s.frame(2000, true);
         push_all(&mut r, &d0, 0);
         drain(&mut r, &|_| 2000);
-        let _lost = s.frame(2000, false);
+        let (_, lost) = s.frame(2000, false);
         let ka = s.keep_alive();
-        r.push(&ka, 0).unwrap();
+        r.push(&ka, 1_000).unwrap();
+        r.poll(1_000);
+        assert!(!r.needs_keyframe(), "frame 1 is being requested");
+        assert_eq!(nacks(&mut r, 1_000), vec![(counter(&lost[0]), 2)]);
+        r.poll(1_000 + GIVE_UP_US);
         assert!(r.needs_keyframe());
         assert_eq!(r.stats.lost, 1);
+
+        // The same with the retransmit arriving.
+        let mut s = Sender::new();
+        let mut r = Reassembler::new(SESSION);
+        let (_, d0) = s.frame(2000, true);
+        push_all(&mut r, &d0, 0);
+        drain(&mut r, &|_| 2000);
+        let (_, d1) = s.frame(2000, false);
+        r.push(&s.keep_alive(), 1_000).unwrap();
+        r.poll(1_000);
+        push_all(&mut r, &d1, 2_000);
+        r.poll(2_000);
+        assert_eq!(drain(&mut r, &|_| 2000), vec![1]);
+        r.poll(100_000);
+        assert!(!r.needs_keyframe());
+        assert_eq!(r.stats.lost, 0);
+
         // A keep-alive that names a frame we have changes nothing.
         let mut r2 = Reassembler::new(SESSION);
         let mut s2 = Sender::new();
@@ -545,12 +775,30 @@ mod tests {
         push_all(&mut r2, &d, 0);
         drain(&mut r2, &|_| 2000);
         r2.push(&s2.keep_alive(), 0).unwrap();
+        r2.poll(100_000);
         assert!(!r2.needs_keyframe());
         assert_eq!(r2.stats.lost, 0);
     }
 
     #[test]
-    fn frame_never_seen_is_a_gap() {
+    fn frame_never_seen_waits_for_its_retransmit() {
+        let mut s = Sender::new();
+        let mut r = Reassembler::new(SESSION);
+        let (_, d0) = s.frame(2000, true);
+        push_all(&mut r, &d0, 0);
+        drain(&mut r, &|_| 2000);
+        let (_, gone) = s.frame(2000, false);
+        let (_, d2) = s.frame(2000, false);
+        push_all(&mut r, &d2, 0);
+        assert_eq!(drain(&mut r, &|_| 2000), Vec::<u32>::new());
+        assert_eq!(nacks(&mut r, 0), vec![(counter(&gone[0]), 2)]);
+        push_all(&mut r, &gone, 1_000);
+        assert_eq!(drain(&mut r, &|_| 2000), vec![1, 2]);
+        assert_eq!(r.stats.lost, 0);
+    }
+
+    #[test]
+    fn frame_never_seen_given_up_is_a_gap() {
         let mut s = Sender::new();
         let mut r = Reassembler::new(SESSION);
         let (_, d0) = s.frame(2000, true);
@@ -559,6 +807,7 @@ mod tests {
         let _gone = s.frame(2000, false);
         let (_, d2) = s.frame(2000, false);
         push_all(&mut r, &d2, 0);
+        r.poll(GIVE_UP_US);
         assert_eq!(drain(&mut r, &|_| 2000), Vec::<u32>::new());
         assert!(r.needs_keyframe());
         assert_eq!((r.stats.lost, r.stats.skipped), (1, 1));
@@ -614,7 +863,23 @@ mod tests {
     }
 
     #[test]
-    fn random_loss_never_hands_out_undecodable_frames() {
+    fn first_missing_fragment() {
+        let mut s = Slot {
+            active: true,
+            base: 100,
+            count: 70,
+            ..Slot::default()
+        };
+        s.have = vec![u64::MAX, u64::MAX]; // all 70 received, padding set
+        assert_eq!(s.first_missing(), None);
+        s.have[1] &= !(1 << 3);
+        assert_eq!(s.first_missing(), Some(100 + 64 + 3));
+        s.have[0] &= !(1 << 63);
+        assert_eq!(s.first_missing(), Some(100 + 63));
+    }
+
+    #[test]
+    fn random_loss_without_retransmits_never_hands_out_undecodable_frames() {
         // Simple LCG so the test is deterministic without a rand dependency.
         let mut seed = 0x1234_5678u64;
         let mut rnd = move || {
@@ -645,10 +910,13 @@ mod tests {
                 last = Some(f.frame);
             }
         }
-        r.poll(now + LOSS_TIMEOUT_US);
-        while r.pop().is_some() {}
         // A last frame lost entirely only shows through the keep-alive.
-        r.push(&s.keep_alive(), now + LOSS_TIMEOUT_US).unwrap();
+        r.push(&s.keep_alive(), now).unwrap();
+        for _ in 0..3 {
+            now += LOSS_TIMEOUT_US;
+            r.poll(now);
+            while r.pop().is_some() {}
+        }
         let st = r.stats;
         assert!(st.delivered > 100 && st.lost > 10, "{st:?}");
         assert_eq!(st.delivered + st.lost + st.skipped, 2000, "{st:?}");
