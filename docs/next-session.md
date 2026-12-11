@@ -16,11 +16,27 @@ desk (see "M2" below). M1 done the same day.
    PC today, so its rule only matters if it is turned on).
 3. ~~Loss: NACK + retransmit~~ done 2026-12-11 (under "NACK", design in PLAN 4.2); committed as `a98676e`.
    Real Wi-Fi bursts get measured with the Surface in M3.
-4. Then M3 (Surface app; decoder option (b) decided). Rotation (set explicitly at start) with M3/rotation work.
+4. M3 (Surface app; decoder option (b) decided): **plan agreed in outline 2026-12-11, steps 0-4 in PLAN 7**.
+   Step 0 done 2026-12-11 (decrypt 4.8 % of a core at 13.6 Mbit/s; under "M3"). Next: step 1 (headless).
+   **Uncommitted**: `crates/annex` (steps 0-1), `justfile` (`surface`, `surface-run`), `Cargo.toml`/`Cargo.lock`
+   (workspace member), `CLAUDE.md` (Surface build commands). The docs (PLAN 4.5.2, M3 steps in section 7, the
+   Wi-Fi fix, this file) were committed on their own on 2026-12-11 at the user's request.
+   Step 1 plan (PLAN 7): `net/` modelled on annex-view (`main.rs` discovery/pairing/control,
+   `receive.rs` replay -> decrypt -> Reassembler -> NACK), pairing code in the log; `decode/` ported from
+   `scratch/m0/vdec` (`h264.rs`, `sys.rs`, decode loop in `main.rs`; GEM dmabufs on both queues, 2 MiB
+   bitstream, YM12 1376x768 capture), `--verify` md5 vs FFmpeg; stats per 5 s (fps, lost/skipped, keyframe
+   requests, NACK missing/retried/abandoned, capture->decoded p50/p99 via the Pong clock offset, CPU per
+   thread from `/proc/self/task/*/stat`, RSS); then `just daemon-clip`, `scratch/m1/motion.sh`, and a
+   10-minute Wi-Fi run logging every burst (size, duration, NACK -> retransmit per retry, repaired or not,
+   `ss -ti` retransmits on the control socket) to decide UDP NACK plan B. Needs SSH to the Surface from the
+   session: it needs the user's SSH agent (`SSH_AUTH_SOCK`); check `ssh alarm@192.168.1.77 true` first.
+   The Surface's key store will be `~/.local/state/annex/` there (secret, like the PC's). Rotation (set explicitly at start)
+   with the rotation work, not M3.
 
 Decided 2026-12-11 (user: "do what you recommend"): loss = NACK + retransmit; PC RSS budget < 300 MB while
-streaming; decoder (b) own Rust. Still open (the user's call):
-- PLAN 4.5.2 edge gestures while annex is in front: before M3.
+streaming; decoder (b) own Rust. Decided 2026-12-11: PLAN 4.5.2 edge gestures = (a) bottom edge only (rtshell edge mask for app_id `annex`, to be
+coded in a surface-rt session before M3 step 3). arch-config nftables (TCP 47801) applied by the user 2026-12-11.
+Still open (the user's call):
 - Public GitHub repo (`Moudoux/annex`, MIT) or private, and CI: not decided. No remote, no CI yet. If public,
   set `git config user.email` to the noreply address before the first commit.
 
@@ -30,7 +46,8 @@ Other open items:
   annexd does not yet set the output's rotation explicitly at start (CLAUDE.md gotcha); do it with rotation.
 - rtshell with annex support is not packaged: it runs from `~/rtshell/rtshell-annex` behind a one-shot
   wrapper `~/rtshell/rtshell`. Packaging is a surface-rt task (user installs).
-- M0.1 Wi-Fi leftovers (10-minute run, power save, 2.4 vs 5 GHz): tune the loss strategy, not blocking.
+- M0.1 Wi-Fi leftovers (10-minute run, power save, 2.4 vs 5 GHz): tune the loss strategy, not blocking. Stalls
+  fixed 2026-12-11 (AP on channel 52, 80 MHz; see M3).
 
 ## State
 
@@ -47,6 +64,114 @@ Other open items:
   accepts TCP 47801 (annexd control) from the LAN; `arch/files/etc/opensnitchd/rules/allow-annex.json` allows
   annexd (`/usr/bin` and dev builds) and annex-view (dev builds) to 127.0.0.1, 192.168.1.x and
   255.255.255.255; `arch/security.task` comment updated. `nft -c` needs root: the user checks it.
+
+## M3 (2026-12-11, night)
+
+**Step 0 done**: `crates/annex` (deps: annex-proto, nix), `just surface` (cross-build with
+`~/Desktop/surface-rt/build/shell/armv7-cc`, plain env vars: cargo no longer runs in muzzle, so the
+`scratch/m0/vdec/xbuild` copy is not needed; copies to `~/annex/annex`), `just surface-run ARGS`.
+
+`annex --bench-crypto` (10,000 sealed 1252-byte datagrams opened with `Link::open_datagram`, thread CPU
+time; `-C target-cpu=cortex-a9`, portable RustCrypto ChaCha20-Poly1305, no NEON), run by the user:
+
+| | Surface (A9) | PC (x86, AVX2) |
+|---|---|---|
+| open | **33.9 us/datagram** (p99 per 64-batch 34.7), 37.0 MB/s | 2.2 us, 570 MB/s |
+| seal | 37.3 us/datagram | 2.7 us |
+| Noise XX handshake (both sides) | 10.1 ms | 0.34 ms |
+| % of one core at 13.6 Mbit/s (1417 datagrams/s) | **4.8 %** | 0.3 % |
+| % of one core at 20 Mbit/s (cap) | **7.1 %** | 0.5 % |
+
+Gate (< ~5 % at 13.6 Mbit/s): passed, with no margin. With decode (~5 %, M0.3) about 10-12 % of a core
+against the 25 % budget. Decryption runs on the receive thread, on another core than decode. If it ever
+matters: a hand-written NEON ChaCha20 (4 blocks at once) would be the lever; not needed now.
+SSH note: this session had no SSH agent (`SSH_AUTH_SOCK` unset), so it couldn't log in to the Surface;
+the user ran the bench.
+
+**Step 1 built and run on the Surface** (2026-12-11, ~20:00, `just daemon-clip`, logs `scratch/m3/`). `crates/annex`:
+`net/` (`mod.rs` discovery/handshake/pairing/`ClockSync` = offset from the min-RTT of the last 16 pongs; `receive.rs`
+UDP -> decrypt -> replay -> Reassembler -> NACK, pings, keyframe requests, longest datagram gap per window;
+`bursts.rs` loss-burst log), `decode/` (`h264.rs`, `sys.rs`, `mod.rs` = `Decoder` on GEM dmabufs, set up from the
+first keyframe's SPS; `worker.rs` decode thread, queue 32 frames), `stats.rs` (CPU per thread, system busy + irq,
+RSS, control socket `TCP_INFO` = what `ss -ti` shows), `verify.rs`. Usage `annex [--seconds N] [--verify DIR]`.
+Crate deps added (all PLAN 6 / workspace): annex-keys, getrandom, tracing, tracing-subscriber, nix ioctl +
+hostname. `just check` green (annex 10 tests). SSH: key `~/.ssh/annex_surface` (user-made, `from=` LAN,
+no forwarding) + `~/.ssh/config` Host 192.168.1.77, so plain `ssh`/`just surface` work. Surface paired (code 5325).
+
+- **Bit-exact**: `--verify` 323 frames (with 7+ keyframe restarts) md5 = FFmpeg framemd5 on the Surface.
+  `--verify` itself costs ~70 % of a core (uncached readback + md5): 16 fps then; don't measure with it.
+- **Cost (gate < 15 %)**: receive 6.7-8.8 % + decode 2.8-5.0 % + rest < 0.5 = **10.3-13.3 % of one core**;
+  system busy 15-30 % (all CPUs incl. idle baseline ~11 %, irq+softirq 0.2-2 %). **RSS 3.1-3.4 MB** (gate < 30).
+  hw decode (queue -> DQBUF) p50 7.5-7.7 ms, p99 9.6-16 ms. Handshake 18-23 ms over Wi-Fi.
+- **Frame rate: blocked by Wi-Fi stalls**, not by annex. Windows without a stall: 60.0 fps, capture->decoded p50
+  12.1-12.8 ms (capture->ready p50 3.8-4.8 ms). Windows with one: 51-59 fps, frames lost, keyframe requests,
+  capture->decoded p99 80-650 ms. Longest gap between datagrams 85-808 ms, 4-25 gaps > 50 ms per 5 s.
+- **Cause found: the Wi-Fi link freezes both ways for 100-900 ms every ~0.5-4 s, also with no stream.**
+  `ping -i 0.01` PC -> Surface idle: avg 22.7 ms, max 636, 123/1479 > 50 ms; during a stream: avg 57, max 916.
+  Pings from the Surface to the PC stall at the same moments (59.5/59.6 s, 64.86/64.87 s). Replies then come in
+  one burst (late originals: "late 90 replayed 104" in a window). Not periodic (no 30 s scan pattern).
+- Power save was **on** again (reassociation at uptime 2547 s); user turned it off (`iw ... power_save off`),
+  which reduced but didn't remove the stalls (still 85-636 ms). NM connection Annex: powersave "disable" now set? (user
+  was given `nmcli connection modify Annex 802-11-wireless.powersave 2`; `nmcli -g` showed `disable`).
+- NACK path when the link works: request -> retransmit 0.3-6.5 ms (try 1), try 2 0.3-4.6 ms; control TCP retransmits
+  0-2 per run. So NACK over TCP is fine; **UDP NACK plan B wouldn't help**: failures are the stalls (> 60 ms give-up).
+- Startup: counters 1..=5/7 missing at every session start (~30-50 ms after counter 0), repaired at once. Not explained.
+- dmesg: mwifiex `CMD_RESP: cmd 0x10c / 0x23f error, result=0x2` (17x around reassociation); tegra_vde's known
+  one-time DEBUG_LOCKS warning. Bluetooth (hci_uart/btbcm) active, rfkill unblocked. SDIO runtime PM `auto`, active.
+- Fixed on the way: burst log counted tail retransmits as new datagrams (test added).
+
+- **Stall located: the access point / channel** (2026-12-11 ~20:25, `scratch/m3/ping-*.log`). Pinging (10 ms) the
+  Surface and the user's phone (192.168.1.216, also on "Annex") at once: both stall at the same moments
+  (59.04/59.05, 61.88, 65.55, 65.78 s), up to 230-260 ms. The wired gateway 192.168.1.1 pinged alongside: max 9.7
+  ms, no stall. Surface with Bluetooth off (UI; rfkill still unblocked): same stalls (max 261 ms). mwifiex `info`
+  (user): fw 14.62.17.p215, rx dropped 48 of 108,848, tx errors 0: the Surface's driver isn't the cause.
+  Suspects on the U7 Lite: off-channel scanning (Wireless Meshing, RF/spectrum scan, nightly channel
+  optimisation), channel 48 busy/interference. Each change is checked with the same two-device ping.
+
+- **Stalls fixed: channel 48 was busy; the AP now runs 5 GHz on channel 52 (DFS), 80 MHz** (2026-12-11 evening,
+  logs and scripts `scratch/m3/wifi/`: `run.sh NAME SECS` pings Surface + phone every 10 ms, `stalls.sh` counts
+  replies > 50 ms). One UniFi change at a time, 15 s runs, Surface / phone (max ms, stalls > 50, > 100):
+
+  | U7 Lite setting | Surface | phone |
+  |---|---|---|
+  | baseline: ch 48 (Auto), 80 MHz, Wireless Meshing on | 455, 21, 7 | (asleep) |
+  | Wireless Meshing off | 372/207, 9/9, 6/4 | 524/197, 9/9, 5/4 |
+  | + 5 GHz width 40 MHz (ch 48) | 166/195, 4/5, 3/1; then 76, 6, 0 | 164/194, 3/6, 2/2; then 74, 7, 0 |
+  | + DFS allowed, **ch 132 fixed, 40 MHz** | **26/11, 0/0, 0/0** | 40/10, 0/0, 0/0 |
+
+  60 s on 132: Surface 6001/6001, avg 2.9, p50 2.45, p99 7.25, max 11.9 ms; phone max 32 ms; no stall.
+  Every stall on 48 started on both clients within 10-20 ms; the U7 Lite's own wired IP (192.168.1.227) pinged
+  alongside stayed at max 2.8 ms: the radio side, not the AP's CPU or uplink. UniFi's scan explains it: a
+  neighbour at -66 dBm on 80 MHz covering 36-48 (~15 dB above the rest), more at -88..-90 dBm, and a Wi-Fi
+  Direct device (hidden, 20 MHz) on 48. UniFi averages looked fine (interference 2.7 %, airtime 6 %): bursts of
+  100-500 ms don't show in averages, and Channel AI (nightly 03:00) could only pick among 36-48 with DFS off.
+  Not separated: fixed channel vs Auto (fixing 48 by hand wasn't tried); the stall rate also varies with the
+  neighbours' load (12-10: one burst per ~30 s, 12-11: every 0.5-4 s).
+- **Stream on 132/40** (`just daemon-clip` + `annex --seconds 21`, `scratch/m3/wifi/clip-ch132.log`): 4 windows
+  of 5 s: **60.0-60.1 fps, frames lost 0, keyframe requests 0, longest datagram gap 12.5-14.7 ms, gaps > 50 ms 0**;
+  capture->decoded p50 11.5-11.7 ms, p99 26-29 ms (99.9 in the first window: the startup burst); CPU 10.8-13.1 %
+  of a core, RSS 3.1 MB; control TCP retransmits 0. Startup counters 1..=6 missing again, repaired in 3 ms.
+- **80 MHz tried: ch 52 (52-64, one neighbour at -89 dBm)**: pings 2x15 s max 36/32 ms, 60 s p50 2.42 p99 12.4
+  max 37.7 ms, no stall > 50, but short 25-38 ms pauses on both clients at once a few times per 15 s. Stream
+  (`clip-ch52.log`): 59.9-60.2 fps, frames lost 0, keyframe requests 0, but longest datagram gap 66.7 ms in the
+  first window (then 33.6, 13.9, 12.6): fails the < 50 ms gap gate that 132/40 passes (12.5-14.7 ms).
+  **10-minute stream on 52/80** (`scratch/m3/wifi/clip-ch52-10min.log`, 120 windows): 59.7-60.3 fps, frames lost
+  0, skipped 0, keyframe requests 0, NACKs 1 (the startup counters 1..=6, repaired in 2.6 ms), no other loss,
+  control TCP retransmits 0. Pauses, not loss: longest datagram gap per window p50 36.7 ms, p90 43.5 ms (132/40:
+  12.5-14.7); gaps > 50 ms: 4 in 2 windows (first window, max 77.4 ms; one at ~5 min, 76.6 ms). capture->decoded
+  p50 11.0-11.7 ms; per-window max p50 39.8, p90 50.2, worst 111 (startup), 84.7, 71.9 ms; per-window p99 median
+  29.2 ms. CPU 10.1-12.6 % of a core, RSS 3.0-3.1 MB. So 52/80 meets "< 1 dropped frame per 10 s" with ~1 visible
+  hitch (~80 ms) per 10 min, and frames arrive ~25 ms later than on 132/40 at worst in a typical window
+  (the display's jitter allowance must cover ~40 ms there vs ~30 ms). 132/40 has no 10-minute run yet.
+  Not used: 124 at 80 MHz (116-128: weather-radar band, 10 min CAC, a -86 dBm neighbour on 116).
+- **U7 Lite settings chosen by the user (2026-12-11): Wireless Meshing off, DFS on, 5 GHz ch 52 fixed, 80 MHz**:
+  full speed for the user's other devices, at ~1 hitch per 10 min for annex (above). Fallback if annex needs it:
+  ch 132 fixed, 40 MHz (cleanest measured; 80 MHz isn't possible on 132 in the EU: needs 144). The Surface is
+  802.11n: 40 MHz max either way. 2.4 GHz unchanged (ch 1, 40 % interference). Risk: a radar detection moves the
+  AP off its DFS channel for 30 min (60 s CAC on 52 and 132; 120-128 need 10 min).
+
+Next: M3 step 1's remaining check on the fixed link: `scratch/m1/motion.sh` (the 10-minute run with the clip is
+done above, on 52/80). If the ~40 ms pauses on 52/80 hurt display pacing in step 2+, compare 132/40 over 10 min.
 
 ## NACK (2026-12-11, late evening)
 
@@ -273,6 +398,11 @@ on the virtual monitor moved the window by exactly (-150, +80).
   UniFi settings.
 - Against the invariant (< 1 dropped frame / 10 s): ~6 frames per 30 s would break it, so the
   cause matters (PLAN 8).
+- **Cause found 2026-12-11 (M3 section): channel 48 was shared with a -66 dBm neighbour on 80 MHz
+  (36-48).** The AP stalled all its 5 GHz clients together for 100-900 ms. Fix: a clear DFS channel.
+  132/40: no ping over 26 ms in 60 s, stream gaps < 15 ms; chosen 52/80: 10-minute stream with no loss,
+  gaps ~37 ms typical, 2 over 50 ms (max 77). Power save on the
+  Surface (now off) made it worse but wasn't the cause.
 
 ## M0.2 tegra_vde (2026-12-10)
 
@@ -549,7 +679,7 @@ On the Surface: test clips in `/tmp` (tmpfs, gone after reboot): `clip-*.h264`, 
 
 ## Open
 
-- Edge gestures while annex is in front (PLAN 4.5.2): asked the user 2026-12-10.
-- M1 needs: one LAN-only nftables rule for annexd's TCP port and an OpenSnitch rule
-  (arch-config); not done yet.
+- ~~Edge gestures while annex is in front (PLAN 4.5.2)~~ decided 2026-12-11: bottom edge only.
+- ~~M1 needs: one LAN-only nftables rule for annexd's TCP port and an OpenSnitch rule
+  (arch-config)~~ applied by the user 2026-12-11.
 - Wi-Fi power save without root.

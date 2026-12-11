@@ -7,8 +7,8 @@ fullscreen app on the Surface (launched from rtshell) decodes it in hardware, sh
 monitor. Pairing is automatic over a LAN broadcast, with one confirmation the first time.
 
 Status: plan agreed in outline 2026-12-10. M0 done 2026-12-10. M1 done 2026-12-11 (annexd streams to
-annex-view on loopback; next-session.md has the numbers). M2 done 2026-12-11 (pairing, encryption, LAN, touch from annex-view; uncommitted).
-Next: NACK + retransmit, then M3.
+annex-view on loopback; next-session.md has the numbers). M2 done 2026-12-11 (pairing, encryption, LAN, touch from annex-view). NACK + retransmit done
+2026-12-11. Next: M3 (steps in section 7).
 
 ## 1. Hard invariants
 
@@ -287,9 +287,16 @@ PC (annexd)                                          Surface (annex)
    Tested from vdec's own KMS code: full-screen YU12 on 76 works, and Tegra30 blends the AR24
    primary's per-pixel alpha over it, including partial alpha (50 % band see-through).
    Fallbacks not needed: plane 87 also takes YU12, and planes have `colorkey.*` properties.
-2. **Edge gestures while annex is in front.** Options: (a) keep only bottom-edge Home, pass
-   the other edges through; (b) pass all edges through, exit with a 3-finger gesture or the
-   Windows key. Open question.
+2. **Edge gestures while annex is in front.** **Decided 2026-12-11: (a) only the bottom edge**
+   stays rtshell's (release = Home, hold = Overview); top, left and right edge touches go to annex
+   (the PC). Why: the top 16 px hold maximized windows' title bars (rtshell's top pull would
+   close annex), the right 16 px their scrollbars; Control Center stays reachable from Home or
+   Super+A. Rejected (b) (all edges through, 3-finger exit): no plain touch route home without
+   the Type Cover, and it clashes with the PC's own multi-finger gestures. Cost: swipes up that
+   start in the bottom 16 px of the PC monitor don't reach the PC (taps do: rtshell replays edge
+   taps). rtshell: an edge mask for app_id `annex` (surface-rt session); check there that a
+   bottom-zone touch that locks sideways is replayed to the app, not swallowed. Needed by M3
+   step 3 (touch).
 3. Optional: `wp_presentation` feedback for latency measurement, if rtshell lacks it.
 4. Direct scanout of a fullscreen buffer whose `wl_surface.set_buffer_transform` matches
    the output's rotation (see 4.6), so a portrait annex stays in direct scanout. **Required**:
@@ -386,12 +393,37 @@ beacon. A tiny `annex-view` for x86 (FFmpeg software decode) to test without the
 `annex-view` injected via libei.
 **M3: Surface app.** Discovery, decode on tegra_vde, dmabuf display, touch + circles.
 Needs the rtshell changes from 4.5.
+Steps (agreed outline 2026-12-11; crate `crates/annex`: `net/` (discovery, pairing, control
+thread, UDP thread: replay -> decrypt -> reassembly -> NACK), `decode/` (ported from
+`scratch/m0/vdec`), `display.rs` (sctk/calloop main thread), `touch.rs`, `status.rs`,
+`stats.rs`; plain threads, no new dependencies, own bitmap font):
+0. Cross-build bring-up (`just surface`: build + copy to `~/annex/` on the Surface) and
+   `annex --bench-crypto`: decrypt us/datagram and % core at 13.6 Mbit/s; Noise handshake
+   time. Gate: decrypt < ~5 % of a core.
+1. Headless: discovery, pairing (code in the log), control (Ping/offset, keyframe, NACK),
+   decode on GEM dmabufs, `--verify` (md5 vs FFmpeg). Stats per 5 s: fps, lost/skipped,
+   keyframe requests, NACK counts, capture->decoded p50/p99, CPU per thread, RSS. A 10-minute
+   Wi-Fi run logging every burst (size, duration, NACK -> retransmit delay per retry, repaired
+   or not, control socket TCP retransmits from `ss -ti`): decides UDP NACK plan B (> ~10 ms
+   TCP delay in bursts). Gates: 60.0 fps, decrypt + decode + receive < ~15 % of a core, no
+   keyframe requests outside outages, RSS < 30 MB.
+2. Display: fullscreen, linux-dmabuf v4 (YU12 in a scanout tranche), one wl_buffer per capture
+   buffer (1366 wide, pitch 1376), mailbox pacing, drift rule (skip/repeat counted), idle
+   inhibit, wp_presentation. Measure shown fps, skipped/repeated vblanks per 10 s,
+   capture->shown p50/p99, annex + rtshell CPU, `on_plane=1`, under Control Center animation
+   and app switches. Gate: < 1 skip/repeat per 10 s.
+3. Touch + circles (ARGB SHM subsurfaces, 250 ms fade), edge mask (4.5.2). Measure touch ->
+   injection p50 (< 10 ms), circle in the next vblank, video unaffected while touching.
+4. Status screens ("Looking for your PC...", code, waiting for Accept, Rejected/Busy/timeout),
+   reconnect after annexd restart / PC sleep, `.desktop` in `~/.local/share`. Measure launch ->
+   first frame, reconnect time, CPU while searching.
+Not in M3: rotation, Wi-Fi power save via NetworkManager, `--stats` polish.
 **M4: polish.** Latency/frame-drop stats (`annex --stats`), loss recovery tuning, systemd
 user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
 
 ## 8. Open questions
 
-- Edge gestures while annex is in front (4.5.2).
+- ~~Edge gestures while annex is in front (4.5.2)~~ decided 2026-12-11: bottom edge only.
 - H.264 vs HEVC: tegra_vde is H.264 only, so H.264. (decided 2026-12-10)
 - ~~Does the KDE portal let us set the virtual monitor's size?~~ No; zkde_screencast instead.
   (M0.4, 2026-12-10)
@@ -400,7 +432,11 @@ user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
   how to stay within "< 1 dropped frame per 10 s" (fix the cause, retransmit on NACK, or
   accept them as the exception). NACK built 2026-12-11: in simulation, bursts up to ~150 ms
   (< 256 datagrams) are repaired without a keyframe, the frames shown that much later;
-  measure on the real Wi-Fi in M3.
+  measure on the real Wi-Fi in M3. Cause found 2026-12-11: a busy channel (a -66 dBm neighbour on
+  80 MHz over 36-48) made the AP stall all clients for 100-900 ms. On a clear channel no stall:
+  132/40 gaps < 15 ms; 52/80 (chosen, for the user's other devices) 10 min with 0 frames lost,
+  0 keyframe requests, typical gaps ~37 ms, 2 over 50 ms (max 77). So: fix the cause (a clear
+  channel); NACK covers the rest; display pacing must allow ~40 ms of jitter on 52/80.
 - ~~Decoder CPU: ~9 ms of kernel time per frame in tegra_vde (M0.2)~~ Cache maintenance on
   the MMAP capture and bitstream buffers. Tegra GEM dmabufs on both queues: ~0.9 ms/frame,
   116 fps max, bit-exact (M0.3, 2026-12-10).
