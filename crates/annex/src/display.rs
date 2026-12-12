@@ -89,10 +89,10 @@ use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
+use smithay_client_toolkit::shell::xdg::{XdgShell, XdgSurface};
 use smithay_client_toolkit::shm::raw::RawPool;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
@@ -111,6 +111,8 @@ use crate::status::font::Canvas;
 use crate::touch::Touches;
 use crate::{Result, Shared};
 
+/// The video buffers' visible size, always (PLAN 4.6).
+const VIDEO_SIZE: (i32, i32) = (1366, 768);
 /// DRM_FORMAT_YUV420: three planes Y, U, V (tegra_vde's YM12).
 const YU12: u32 = u32::from_le_bytes(*b"YU12");
 const MOD_LINEAR: u64 = 0;
@@ -296,6 +298,8 @@ struct App {
     feedback: Option<Result<(), String>>,
     configured: bool,
     size: (i32, i32),
+    /// The window geometry last set ([`App::set_geometry`]).
+    geometry: (i32, i32),
     buffers: Vec<wl_buffer::WlBuffer>,
     /// The dmabufs behind `buffers`, kept for their lifetime.
     _planes: Vec<[OwnedFd; 3]>,
@@ -437,6 +441,7 @@ impl Display {
             feedback: None,
             configured: false,
             size: (0, 0),
+            geometry: (0, 0),
             buffers: Vec::new(),
             _planes: Vec::new(),
             elastic: (policy.is_none() && !mailbox)
@@ -722,6 +727,7 @@ impl App {
             info!("display: video replaces the status screen");
             self.update_inhibit();
         }
+        self.set_geometry(VIDEO_SIZE);
         let surface = self.window.wl_surface().clone();
         surface.attach(Some(&self.buffers[f.buffer]), 0, 0);
         surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
@@ -780,7 +786,19 @@ impl App {
         if self.size.0 > 0 && self.size.1 > 0 {
             self.size
         } else {
-            (1366, 768)
+            VIDEO_SIZE
+        }
+    }
+
+    /// Make the main surface's buffer (`size`) the window geometry; applies on the next commit.
+    /// Without one it is the bounds of the surface and its subsurfaces, so a circle that sticks
+    /// out at the top or left moves its origin and the compositor shifts the whole picture.
+    fn set_geometry(&mut self, size: (i32, i32)) {
+        if self.geometry != size {
+            self.window
+                .xdg_surface()
+                .set_window_geometry(0, 0, size.0, size.1);
+            self.geometry = size;
         }
     }
 
@@ -872,6 +890,7 @@ impl App {
             warn!("status screen attach: {e}");
             return;
         }
+        self.set_geometry((w, h));
         surface.damage_buffer(0, 0, w, h);
         self.current = None;
         if !self.first_screen_logged {

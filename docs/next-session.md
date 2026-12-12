@@ -1,5 +1,12 @@
 # Next session
 
+Updated 2026-12-12 ~23:05 (on the PC): **the picture no longer jumps on touches near the top or left edge** (0.1.0-3
+of the Surface package). annex never set its xdg window geometry, so it defaulted to the bounds including the circle
+subsurfaces: a circle sticking out at the top/left moved the origin by up to 40 px and rtshell shifted the whole
+picture. Now `App::set_geometry` sets it to the attached buffer's size. Checked on the Surface with scripted touches at
+(700,8) and (8,400) on the "Looking for your PC" screen: 0.1.0-2 shifts 32 px, the new build doesn't move. Same code path for
+video, not looked at with a live stream. `just check` passes. Before that:
+
 Updated 2026-12-12 ~23:00 (on the Mac): **macOS refines coarse pictures too** (PLAN 4.7) and annexd.app is
 installed in /Applications (`just mac-install`). VideoToolbox measured on synthetic scenes, decoded against the source:
 drags 54-55 dB during and after (repeats change nothing, as on Linux); a sudden change 41-44 dB on a smooth picture

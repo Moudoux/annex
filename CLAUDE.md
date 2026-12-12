@@ -130,6 +130,8 @@ Cargo workspace (PLAN.md section 5):
 - rtshell sends no `wp_presentation` feedback for a new window's static SHM content (no later render takes
   it): annex times its first status screen by the frame callback. Screenshot: `pkill -USR1 -x rtshell-annex`
   on the Surface -> `/tmp/rtshell-shot-N.png` (YU12 video shows black).
+- annex must keep its xdg window geometry equal to the main buffer (`set_geometry`): unset, it includes the
+  circle subsurfaces, and one past the top/left edge shifts the whole picture.
 - annex started from rtshell's Home logs to the journal (`journalctl --user -t annex`, no 5 s statistics);
   over SSH it logs to stderr. Pairing tests: a fresh `ANNEX_STATE_DIR` under `~/annex/scratch/` on the
   Surface; each Accept adds that throwaway key to annexd's peers.
