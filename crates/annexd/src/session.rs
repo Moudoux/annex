@@ -16,8 +16,8 @@ use annex_proto::{HEIGHT, PROTOCOL_VERSION, WIDTH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::OnceCell;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::{OnceCell, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
@@ -41,10 +41,12 @@ pub struct Shared {
     /// Keys rejected (or not answered) since annexd started.
     ignored: Mutex<HashSet<PublicKey>>,
     dbus: OnceCell<zbus::Connection>,
+    /// Becomes true when annexd is asked to stop (SIGTERM, Ctrl+C).
+    stop: watch::Receiver<bool>,
 }
 
 impl Shared {
-    pub fn new(keys: Keypair, store: Store, input: Input) -> Self {
+    pub fn new(keys: Keypair, store: Store, input: Input, stop: watch::Receiver<bool>) -> Self {
         Self {
             keys,
             store,
@@ -52,6 +54,7 @@ impl Shared {
             busy: AtomicBool::new(false),
             ignored: Mutex::new(HashSet::new()),
             dbus: OnceCell::new(),
+            stop,
         }
     }
 
@@ -271,6 +274,7 @@ async fn stream_video(
         };
     info!(session = format_args!("{session:08x}"), %dest, "streaming");
     shared.input.session_start();
+    let mut stop = shared.stop.clone();
     let result: Result<()> = async {
         ch.send(Message::Welcome {
             session,
@@ -306,6 +310,12 @@ async fn stream_video(
                 Some(e) = failed_rx.recv() => {
                     ch.bye(ByeReason::Failed).await;
                     return Err(e.into());
+                }
+                // A dropped sender (annexd exiting) counts as a stop too.
+                _ = async { stop.wait_for(|s| *s).await.map(|_| ()) } => {
+                    ch.bye(ByeReason::Normal).await;
+                    info!("annexd stopping: told the viewer");
+                    return Ok(());
                 }
             }
         }

@@ -1,6 +1,21 @@
 # Next session
 
-Updated 2026-12-12 ~12:20: **M3 step 4 done (uncommitted)**: status screens, reconnects, `.desktop` on the
+Updated 2026-12-12 ~16:05: **M4 step 1 built and tested, uncommitted** (block "M4 step 1" under "Start here"):
+`dist/annexd.service`, annexd stops cleanly on SIGTERM (Bye to the viewer). Not installed: the unit is
+installed and enabled with the step 4 package (arch-config `user-service annexd.service`). Next: step 2
+(`annex --stats`). Before that:
+
+Updated 2026-12-12 ~12:45: **the user chose M4 polish; rotation is postponed until the user brings it up**
+(PLAN 4.5.4/4.6 unchanged; when it comes back, start with a Surface check that a buffer with
+`set_buffer_transform` stays on plane 76 under a rotated rtshell). **M4 plan agreed** (PLAN 7, M4 steps 1-4:
+unit enabled at every login, `--stats` = log lines + per-session summary, no overlay; order unit -> stats ->
+loss/reconnect tuning -> PKGBUILDs). Not started. Before that:
+
+Updated 2026-12-12 ~12:30: **M3 done; step 4 committed as `8145852`** (not pushed, no remote). Next: the user
+picks between rotation (PLAN 4.5.4/4.6, left out of M3) and M4 polish (PLAN 7); open issues listed in the
+"M3 step 4" block and under "Other open items". Before that:
+
+Updated 2026-12-12 ~12:20: **M3 step 4 done**: status screens, reconnects, `.desktop` on the
 Surface; all measured, including pairing Accept/Reject and PC suspend/resume (resume -> video ~4.8 s, 3 s
 of it the PC's Ethernet link). Found and
 fixed an annexd busy-flag bug (two viewers could stream at once; NVIDIA's driver then crashed annexd). Block
@@ -32,7 +47,31 @@ desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
 
-**M3 step 4 (2026-12-12 ~12:20; done, uncommitted, tree has the changes below).** Per PLAN 7.4; the state machine
+**M4 step 1 (2026-12-12 ~16:05; done, uncommitted).** PLAN 7 M4.1.
+- **Idle cost** (annexd running, no viewer, 60 s, `/proc` sampling): **CPU < 1 tick in 60 s (< 0.02 % of a
+  core), 2.3 context switches/s, RSS 25 MB, 2 threads** (`annexd`, `input`). Fine for always-on.
+- **Code.** `main.rs`: SIGTERM (systemd) and SIGINT stop the same way: a `watch` stop flag in
+  `session::Shared`, sessions in a `JoinSet`, up to 2 s (`STOP_GRACE`) for them to end. `session.rs`: a
+  streaming session sees the flag, sends `Bye(Normal)`, then the usual teardown (pipeline stop, KWin removes
+  `Virtual-annex`). Pairing/handshake connections don't watch the flag (they end with the process).
+- **`dist/annexd.service`**: `WantedBy=`/`PartOf=`/`After=graphical-session.target`, `Requisite=` it, after
+  `xdg-desktop-portal.service pipewire.service`, `Type=exec`, `ExecStart=/usr/bin/annexd`,
+  `Restart=on-failure`, `RestartSec=2s`, `TimeoutStopSec=5s`, `Slice=app.slice`. `systemd-analyze --user verify`:
+  only "/usr/bin/annexd not executable" (not packaged yet). The user manager has `WAYLAND_DISPLAY`,
+  `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP` (Plasma imports them).
+- **Tested** as a transient unit with the same properties (`systemd-run --user --unit=annexd-test ...
+  target/release/annexd`; nothing installed), KWin capture, Surface over SSH (logs `scratch/m4/`):
+  - logs go to the journal (`journalctl --user -u <unit>`); the portal restored silently ("touch input ready
+    in 3.38 s" on the first start after login-time idle, 10 ms on the next);
+  - Surface: launch -> first frame 1316 ms;
+  - `systemctl --user stop` while streaming: SIGTERM -> Bye -> unit stopped in **160 ms**, `Virtual-annex`
+    gone; annex "annexd said bye: Normal" -> Reconnecting screen at once;
+  - SIGKILL -> `Restart=on-failure` restarted it **2.1 s** later; annex reconnected, video 0.25 s after the
+    new annexd listened.
+- **Install (step 4)**: the package puts the unit in `/usr/lib/systemd/user/`; arch-config enables it with its
+  `user-service` template. OpenSnitch will likely prompt once for `/usr/bin/annexd` (rules are per path).
+
+**M3 step 4 (2026-12-12 ~12:20; done, committed as `8145852`, not pushed).** Per PLAN 7.4; the state machine
 and screens were agreed with the user before coding (no auto retry after Rejected: tap; idle inhibit only
 while pairing/connected/video; Noto Sans Light baked as bitmaps).
 - **Code.** `connection.rs` (new): the connection thread's loop SEARCHING -> connect -> PAIRING -> CONNECTED
@@ -297,7 +336,8 @@ Still open (the user's call):
 
 Other open items:
 - Rotation (PLAN 4.5.4/4.6): untested on the Surface (buffer transform = output transform must keep the video
-  on plane 76; rtshell log `video elements=N on_plane=M`). Postponed by the user 2026-12-10; needed for portrait.
+  on plane 76; rtshell log `video elements=N on_plane=M`). Postponed by the user 2026-12-10 and again 2026-12-12 (after M3: "I'll tell you
+  when I want to add it"); needed for portrait.
   annexd does not yet set the output's rotation explicitly at start (CLAUDE.md gotcha); do it with rotation.
 - rtshell with annex support is not packaged: it runs from `~/rtshell/rtshell-annex` behind a one-shot
   wrapper `~/rtshell/rtshell`. Packaging is a surface-rt task (user installs).

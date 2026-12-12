@@ -18,9 +18,12 @@ mod testsrc;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use annex_proto::CONTROL_PORT;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -30,6 +33,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// new keys need Accept. The beacon is broadcast to 255.255.255.255. The firewall
 /// (arch-config nftables `lan` chain) admits TCP 47801 from the LAN only.
 const BIND_ADDR: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+
+/// How long a stop waits for sessions to say Bye and tear down their pipeline.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 fn init_logging() {
     use tracing_subscriber::prelude::*;
@@ -87,7 +93,10 @@ async fn serve() -> Result<()> {
         .map_err(|e| format!("static key in {}: {e}", store.dir().display()))?;
     let public = *keys.public();
     let input = input::Input::spawn(store.clone())?;
-    let shared = Arc::new(session::Shared::new(keys, store, input));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let shared = Arc::new(session::Shared::new(keys, store, input, stop_rx));
+    // systemd stops a unit with SIGTERM; a terminal with SIGINT.
+    let mut sigterm = signal(SignalKind::terminate())?;
 
     let addr = SocketAddr::from((BIND_ADDR, CONTROL_PORT));
     let listener = TcpListener::bind(addr)
@@ -96,7 +105,8 @@ async fn serve() -> Result<()> {
     info!(%addr, "annexd listening");
     tokio::spawn(beacon::run(BIND_ADDR, CONTROL_PORT, public));
 
-    loop {
+    let mut sessions = JoinSet::new();
+    let signal = loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = match accepted {
@@ -107,7 +117,7 @@ async fn serve() -> Result<()> {
                     }
                 };
                 let shared = shared.clone();
-                tokio::spawn(async move {
+                sessions.spawn(async move {
                     debug!(%peer, "connection");
                     match session::run(stream, peer, shared).await {
                         Ok(()) => info!(%peer, "viewer disconnected"),
@@ -115,10 +125,17 @@ async fn serve() -> Result<()> {
                     }
                 });
             }
-            _ = tokio::signal::ctrl_c() => {
-                info!("stopping");
-                return Ok(());
-            }
+            Some(_) = sessions.join_next() => {}
+            _ = tokio::signal::ctrl_c() => break "SIGINT",
+            _ = sigterm.recv() => break "SIGTERM",
         }
+    };
+    info!("stopping ({signal})");
+    let _ = stop_tx.send(true);
+    let drained = async { while sessions.join_next().await.is_some() {} };
+    if tokio::time::timeout(STOP_GRACE, drained).await.is_err() {
+        // Pairing questions and handshakes don't watch the flag; they just end with the process.
+        debug!("{} connection(s) still open at exit", sessions.len());
     }
+    Ok(())
 }

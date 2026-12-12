@@ -32,6 +32,9 @@ Cargo workspace (PLAN.md section 5):
   `font.bin`, baked by `crates/annex/fonts/bake.py`), `annex.desktop` (installed on the Surface in
   `~/.local/share/applications`).
 
+- `dist/annexd.service`: systemd user unit (M4; enabled at login with the Plasma session, installed by the
+  PC package through arch-config).
+
 ## Commands
 
 - `just check`: fmt, clippy `-D warnings`, tests (what CI would run). `just test` for tests only.

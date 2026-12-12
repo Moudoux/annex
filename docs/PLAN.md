@@ -473,6 +473,20 @@ thread, UDP thread: replay -> decrypt -> reassembly -> NACK), `decode/` (ported 
 Not in M3: rotation, Wi-Fi power save via NetworkManager, `--stats` polish.
 **M4: polish.** Latency/frame-drop stats (`annex --stats`), loss recovery tuning, systemd
 user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
+Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the user brings it up):
+1. systemd user unit `dist/annexd.service`, **enabled at every login** (tied to
+   `graphical-session.target`, restart on failure; beacon always on, the virtual monitor only while a
+   Surface is connected), installed through arch-config. Measure annexd's idle cost first.
+   **Built and tested 2026-12-12** (next-session "M4 step 1"): idle < 0.02 % of a core, 2.3 wakeups/s;
+   SIGTERM -> Bye -> stopped in 160 ms; restart on failure 2.1 s. Installed with the step 4 package.
+2. `annex --stats`: **the 5-s statistics lines (also when started from Home) plus a per-session summary**
+   on exit and on each lost session (frames shown, skips + repeats per 10 s, capture->shown p50/p99,
+   loss/NACK totals). No on-screen overlay (it would take the video out of direct scanout).
+3. Loss and reconnect tuning: Wi-Fi power save off while streaming (NetworkManager D-Bus if
+   unprivileged, PLAN 4.4), after a loss try the last address at once, a beacon probe at launch, a Bye
+   on SIGTERM; a 10-minute Wi-Fi run before and after (the 60 ms NACK give-up).
+4. PKGBUILDs (annexd + unit: arch-config; annex + `.desktop`: `[surface]`), after the font's full OFL
+   text is added; source `git+file://` until a GitHub repo is decided.
 
 ## 8. Open questions
 

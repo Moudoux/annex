@@ -1,0 +1,19 @@
+[Unit]
+Description=annex: Surface RT as a wireless monitor (streams a KWin virtual output)
+# Needs KWin (zkde_screencast), the portal (touch through libei) and PipeWire: start with
+# the Plasma session and stop when it ends.
+PartOf=graphical-session.target
+After=graphical-session.target xdg-desktop-portal.service pipewire.service
+Requisite=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/annexd
+# SIGTERM: annexd says Bye to a connected Surface and removes the virtual monitor.
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+Slice=app.slice
+
+[Install]
+WantedBy=graphical-session.target
