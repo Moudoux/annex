@@ -1,20 +1,31 @@
 //! annexd: makes a 1366x768 virtual monitor in KWin, encodes it with NVENC and streams it
-//! to one viewer over UDP. See docs/PLAN.md 4.3.
+//! to one viewer over UDP. See docs/PLAN.md 4.3. On macOS (4.7) the monitor is a
+//! CGVirtualDisplay, encoded with VideoToolbox, without touch.
 //!
 //! Every connection is a Noise XX handshake; a new viewer key needs Accept on the PC
 //! (notification with the pairing code). Keys live in `~/.local/state/annex/` (secrets).
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("annexd runs on Linux (KDE Plasma) and macOS");
+
 mod beacon;
-mod capture;
 mod clock;
-mod encode;
-mod input;
-mod notify;
 mod pipeline;
-mod screencast;
 mod sender;
 mod session;
 mod testsrc;
+
+// The platform parts: the same names and interfaces on both systems.
+#[cfg_attr(target_os = "macos", path = "mac/capture.rs")]
+mod capture;
+#[cfg_attr(target_os = "macos", path = "mac/encode.rs")]
+mod encode;
+#[cfg_attr(target_os = "macos", path = "mac/input.rs")]
+mod input;
+#[cfg_attr(target_os = "macos", path = "mac/notify.rs")]
+mod notify;
+#[cfg_attr(target_os = "macos", path = "mac/screencast.rs")]
+mod screencast;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -32,6 +43,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Where annexd listens: every interface (the LAN), now that everything is encrypted and
 /// new keys need Accept. The beacon is broadcast to 255.255.255.255. The firewall
 /// (arch-config nftables `lan` chain) admits TCP 47801 from the LAN only.
+/// `ANNEX_BIND` (debugging) replaces it: with 127.0.0.1 no other device sees annexd.
 const BIND_ADDR: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 /// How long a stop waits for sessions to say Bye and tear down their pipeline.
@@ -43,19 +55,25 @@ fn init_logging() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let registry = tracing_subscriber::registry().with(filter);
     // Under systemd log to the journal, else to stderr.
+    #[cfg(target_os = "linux")]
     if stderr_is_journal()
         && let Ok(journald) = tracing_journald::layer()
     {
         registry.with(journald).init();
-    } else {
-        registry
-            .with(tracing_subscriber::fmt::layer().with_target(false))
-            .init();
+        return;
     }
+    registry
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_writer(std::io::stderr),
+        )
+        .init();
 }
 
 /// True when stderr is the journal stream systemd set up for us. `JOURNAL_STREAM` alone
 /// is inherited by child processes of anything systemd started (a terminal, an editor).
+#[cfg(target_os = "linux")]
 fn stderr_is_journal() -> bool {
     let Some(v) = std::env::var_os("JOURNAL_STREAM") else {
         return false;
@@ -78,8 +96,13 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    ffmpeg_next::init()?;
-    pipewire::init();
+    #[cfg(target_os = "linux")]
+    {
+        ffmpeg_next::init()?;
+        pipewire::init();
+    }
+    #[cfg(target_os = "macos")]
+    screencast::init();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -98,12 +121,16 @@ async fn serve() -> Result<()> {
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    let addr = SocketAddr::from((BIND_ADDR, CONTROL_PORT));
+    let bind = match std::env::var("ANNEX_BIND") {
+        Ok(v) => v.parse().map_err(|e| format!("ANNEX_BIND={v}: {e}"))?,
+        Err(_) => BIND_ADDR,
+    };
+    let addr = SocketAddr::from((bind, CONTROL_PORT));
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("listen on {addr}: {e}"))?;
     info!(%addr, "annexd listening");
-    let beacon = tokio::spawn(beacon::run(BIND_ADDR, CONTROL_PORT, public));
+    let beacon = tokio::spawn(beacon::run(bind, CONTROL_PORT, public));
 
     let mut sessions = JoinSet::new();
     let signal = loop {

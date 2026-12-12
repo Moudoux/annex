@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio::sync::OnceCell;
 use tracing::debug;
 use zbus::Variant;
 
 use crate::Result;
+use crate::session::Decision;
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -36,14 +38,6 @@ trait Notifications {
 
     #[zbus(signal)]
     fn notification_closed(&self, id: u32, reason: u32) -> zbus::Result<()>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    Accept,
-    /// Reject pressed, or the notification dismissed.
-    Reject,
-    Timeout,
 }
 
 const ACCEPT: &str = "accept";
@@ -75,9 +69,23 @@ fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Asks pairing questions; connects to the session bus at the first one.
+#[derive(Default)]
+pub struct Notifier {
+    dbus: OnceCell<zbus::Connection>,
+}
+
+impl Notifier {
+    /// See [`ask`].
+    pub async fn ask(&self, device: &str, code: u16, timeout: Duration) -> Result<Decision> {
+        let conn = self.dbus.get_or_try_init(zbus::Connection::session).await?;
+        ask(conn, device, code, timeout).await
+    }
+}
+
 /// Ask the user whether `device` (with pairing code `code`) may connect. Cancel-safe: dropping
 /// the future closes the notification.
-pub async fn ask(
+async fn ask(
     conn: &zbus::Connection,
     device: &str,
     code: u16,

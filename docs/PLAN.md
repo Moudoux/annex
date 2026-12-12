@@ -382,6 +382,29 @@ PC (annexd)                                          Surface (annex)
 - During the switch: one keyframe after the change; the Surface keeps the old picture
   until the first rotated frame arrives.
 
+### 4.7 macOS daemon
+
+`annexd` also runs on a Mac (Apple silicon; added 2026-12-12; written for macOS 14+, tested only on
+27.2, M1 Pro). Protocol, session, sender and the Surface app are the same; the platform modules
+(`capture`, `encode`, `input`, `notify`, `screencast`) have macOS versions with the same interfaces
+in `crates/annexd/src/mac/`, chosen in `main.rs`.
+
+- **No touch** (decided 2026-12-12): macOS has no public multi-touch injection. Touches are ignored;
+  the Surface still draws its circles.
+- Monitor: `CGVirtualDisplay`, a private CoreGraphics class, looked up at run time. The reported size
+  is 320x180 mm (108 ppi): with the real 235 mm macOS picks a scaled 1024x576 mode. macOS remembers
+  the mode by vendor/product/serial, so a new size needs a new `SERIAL`. Setting the mode from
+  annexd doesn't work reliably (the process's display list goes stale). `capture.rs` refuses to
+  stream a monitor that isn't native.
+- Capture: ScreenCaptureKit, BGRA IOSurfaces straight to the encoder, frames only on changes.
+- Encoder: VideoToolbox, Main + CAVLC, one slice, 1 ref frame, 12 Mbit/s average. BT.601 has to be set
+  twice: `YCbCrMatrix` only labels the stream, `PixelTransferProperties` does the conversion.
+  `DataRateLimits` together with the latter breaks the rate control (30-37 Mbit/s). The VBV properties
+  would cap frames at ~85 KB but cost 7 ms per frame (18 ms, over the 60 Hz budget).
+- Pairing: a CFUserNotification alert; Reject is the default button.
+- Permission: Screen Recording, given to `target/annexd.app` (`just mac-app`), not to the terminal.
+  Signed with a certificate (`ANNEX_SIGN`) it survives rebuilds; ad hoc it doesn't.
+
 ## 5. Layout
 
 ```
@@ -407,6 +430,7 @@ with ashpd), `tokio`, `wayland-client`/`wayland-scanner` (zkde_screencast), `nix
 annex-view (PC test tool): `ffmpeg-next` (+ software-scaling), `smithay-client-toolkit`
 (added 2026-12-11). annexd also `futures-util` (StreamExt for reis/zbus streams; already
 pulled in by ashpd; added 2026-12-11).
+macOS annexd: `objc2`, `block2`, `dispatch2` and the `objc2-*` framework crates (added 2026-12-12).
 Surface: `smithay-client-toolkit` / `wayland-client`, `nix` (V4L2 ioctls, dmabuf),
 maybe `gstreamer` (option a), no async runtime (a `calloop` or plain poll loop).
 No tokio on the Surface (memory and wakeups).

@@ -18,7 +18,15 @@ use annex_proto::video::Packetiser;
 use tracing::{debug, info, warn};
 
 use crate::clock::now_us;
-use crate::encode::EncodedFrame;
+
+/// One encoded picture (H.264 Annex B; a keyframe starts with its SPS and PPS).
+pub struct EncodedFrame {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub capture_us: u64,
+    /// Time in the encoder, with copies, uploads and the colour conversion.
+    pub encode_us: u32,
+}
 
 /// What the sender thread is given: frames from capture, NACKs from the control channel.
 pub enum Input {

@@ -17,19 +17,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::Result;
 use crate::clock::now_us;
 use crate::input::Input;
-use crate::notify::{self, Decision};
+use crate::notify::Notifier;
 use crate::pipeline::Pipeline;
 
 const TIMEOUT: Duration = Duration::from_micros(control::TIMEOUT_US);
 /// How long the pairing question waits for the user (PLAN 4.1).
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The user's answer to a pairing question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Accept,
+    /// Reject pressed, or the question dismissed.
+    Reject,
+    Timeout,
+}
 
 /// State shared by all connections.
 pub struct Shared {
@@ -40,7 +49,7 @@ pub struct Shared {
     busy: AtomicBool,
     /// Keys rejected (or not answered) since annexd started.
     ignored: Mutex<HashSet<PublicKey>>,
-    dbus: OnceCell<zbus::Connection>,
+    notifier: Notifier,
     /// Becomes true when annexd is asked to stop (SIGTERM, Ctrl+C).
     stop: watch::Receiver<bool>,
 }
@@ -53,13 +62,9 @@ impl Shared {
             input,
             busy: AtomicBool::new(false),
             ignored: Mutex::new(HashSet::new()),
-            dbus: OnceCell::new(),
+            notifier: Notifier::default(),
             stop,
         }
-    }
-
-    async fn dbus(&self) -> Result<&zbus::Connection> {
-        Ok(self.dbus.get_or_try_init(zbus::Connection::session).await?)
     }
 }
 
@@ -234,8 +239,7 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Re
 async fn pair(ch: &mut Channel, shared: &Shared, name: &str, code: u16) -> Result<Decision> {
     ch.send(Message::PairPending).await?;
     info!(device = %name, code = format_args!("{code:04}"), "new viewer: asking the user");
-    let dbus = shared.dbus().await?;
-    let ask = notify::ask(dbus, name, code, PAIRING_TIMEOUT);
+    let ask = shared.notifier.ask(name, code, PAIRING_TIMEOUT);
     tokio::pin!(ask);
     loop {
         tokio::select! {

@@ -22,6 +22,8 @@ Cargo workspace (PLAN.md section 5):
   encodes in the process callback), `encode.rs` (NVENC settings), `sender.rs` (packetise, pace,
   answer NACKs, keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
   notification), `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
+  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast` with the same
+  interfaces (PLAN 4.7); a change to one side's interface needs the other.
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
 - `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
@@ -43,7 +45,9 @@ Cargo workspace (PLAN.md section 5):
 - `just daemon` (annexd, LAN), `just view [--headless] [--seconds N] [--dump F.h264]
   [--drag X,Y,DX,DY[,HOLD,STEP]]` (viewer; left mouse button = touch; `--drag` = scripted touch). `just daemon-clip` streams `scratch/m0/clip.bgr0` at 60 Hz instead of
   KWin (works while the session is locked).
-- Debug env vars: `ANNEX_LOG` (tracing filter), `ANNEX_TEST_SOURCE` (clip path or `pattern`),
+- On a Mac: `just mac-app` builds `target/annexd.app` (`ANNEX_SIGN=<identity>` keeps the Screen Recording
+  permission across rebuilds), start it with `open`; `just check-mac` instead of `just check`.
+- Debug env vars: `ANNEX_BIND` (annexd's address; 127.0.0.1 hides it from the LAN), `ANNEX_LOG` (tracing filter), `ANNEX_TEST_SOURCE` (clip path or `pattern`),
   `ANNEX_PACE_MBPS`, `ANNEX_PC=host[:port]` (viewer skips discovery), `ANNEX_DROP_PCT` (viewer
   drops datagrams), `ANNEX_STATE_DIR` (key store directory: a viewer with a fresh dir is a new
   device; never point two programs at the same dir).

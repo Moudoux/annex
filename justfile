@@ -42,3 +42,20 @@ surface:
 # Build, copy and run the Surface app over SSH with ARGS
 surface-run *args: surface
     ssh {{surface_host}} annex/annex {{args}}
+
+# macOS: build target/annexd.app, so macOS gives permissions to annexd and not to the terminal.
+# ANNEX_SIGN names a signing identity; the default (ad hoc) makes macOS ask again after a rebuild.
+[macos]
+mac-app:
+    cargo build --release -p annexd
+    mkdir -p target/annexd.app/Contents/MacOS
+    cp dist/macos/Info.plist target/annexd.app/Contents/Info.plist
+    cp target/release/annexd target/annexd.app/Contents/MacOS/annexd
+    codesign --force --sign "{{env("ANNEX_SIGN", "-")}}" target/annexd.app
+
+# What `just check` does, for the crates that build on macOS
+[macos]
+check-mac:
+    cargo fmt --all --check
+    cargo clippy --locked -p annexd -p annex-proto -p annex-keys --all-targets -- -D warnings
+    cargo test --locked -p annexd -p annex-proto -p annex-keys

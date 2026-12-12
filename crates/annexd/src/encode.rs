@@ -7,18 +7,11 @@ use std::time::Instant;
 use ffmpeg_next::{Dictionary, Packet, Rational, codec, encoder, format, frame, picture};
 
 use crate::Result;
+use crate::sender::EncodedFrame;
 
 /// Average bitrate for VBR; peaks are capped at [`MAX_BITRATE`] (PLAN 2: 8-15 typical, 20 cap).
 const BITRATE: usize = 12_000_000;
 const MAX_BITRATE: usize = 20_000_000;
-
-pub struct EncodedFrame {
-    pub data: Vec<u8>,
-    pub keyframe: bool,
-    pub capture_us: u64,
-    /// Time in `encode`: copy into the frame, upload, colour conversion, NVENC.
-    pub encode_us: u32,
-}
 
 pub struct Encoder {
     enc: encoder::Video,

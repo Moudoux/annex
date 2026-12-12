@@ -1,5 +1,5 @@
-//! One streaming session's threads: virtual output (Wayland) -> capture + encode (PipeWire)
-//! -> sender (UDP). Started when a viewer says Hello, stopped when it goes, so the monitor
+//! One streaming session's threads: virtual output (KWin; macOS: CGVirtualDisplay) -> capture +
+//! encode (PipeWire + NVENC; ScreenCaptureKit + VideoToolbox) -> sender (UDP). Started when a viewer says Hello, stopped when it goes, so the monitor
 //! exists only while a viewer is connected (PLAN 4.3).
 
 use std::net::{SocketAddr, UdpSocket};
@@ -34,7 +34,7 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// Blocking: creates the output and waits for KWin (~11 ms). `failed` receives a message
+    /// Blocking: creates the output and waits for it (KWin: ~11 ms). `failed` receives a message
     /// if anything stops working later.
     pub fn start(
         session: u32,
@@ -42,7 +42,7 @@ impl Pipeline {
         link: Arc<Link>,
         failed: UnboundedSender<String>,
     ) -> Result<Self> {
-        // Open NVENC first: if it fails, no monitor appears and disappears.
+        // Open the encoder first: if it fails, no monitor appears and disappears.
         let encoder = Encoder::new(WIDTH, HEIGHT)?;
         let test_source = std::env::var("ANNEX_TEST_SOURCE").ok();
         let output = match test_source {
@@ -50,7 +50,7 @@ impl Pipeline {
             None => {
                 let f = failed.clone();
                 Some(VirtualOutput::create(WIDTH, HEIGHT, move || {
-                    let _ = f.send("KWin closed the virtual output".into());
+                    let _ = f.send("the virtual output was closed".into());
                 })?)
             }
         };
@@ -68,7 +68,10 @@ impl Pipeline {
         let g = gate.clone();
         let sender = std::thread::Builder::new()
             .name("sender".into())
-            .spawn(move || sender::run(session, socket, link, rx, g))?;
+            .spawn(move || {
+                crate::clock::precise_sleep();
+                sender::run(session, socket, link, rx, g)
+            })?;
 
         let force_key = Arc::new(AtomicBool::new(false));
         let on_error = move |e| {

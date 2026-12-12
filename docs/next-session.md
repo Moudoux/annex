@@ -1,5 +1,14 @@
 # Next session
 
+Updated 2026-12-12 ~22:00 (on the Mac): **annexd runs on macOS** (PLAN 4.7).
+Paired with the Surface (its annex unchanged) and streaming over Wi-Fi on both ends: moving window 59-60 fps,
+6.5-7.2 Mbit/s, encode p50 11.4-12.3 ms, capture->sent p50 12.4-13.2 / p99 16.5-17.2 ms, a few NACKs per 10 s, no
+keyframe requests, 6 % of a core, 34 MB RSS. Surface-side latency, skips and repeats not measured (no SSH from the
+Mac). Linux annexd: clippy and tests pass in an Arch container after the split; not run on the PC yet.
+Open: choosing between PC and Mac when both run (the Surface takes the first paired one); start at login on the
+Mac; keyframes of 200-500 KB on busy pictures; Surface circles with a host that ignores touch; `annexd` on the PC
+was stopped by the user for this test (start it again). Before that:
+
 Updated 2026-12-12 ~18:20 (both packages installed): **the user applied `taskpod main.task -r annex` at 18:16:50**:
 annexd 0.1.0-1 installed, `annexd.service` enabled and active. Its first starts failed with `Address already in use`
 (Claude's dev `just daemon-clip` held 47801); `Restart=on-failure` brought it up after the dev daemon stopped (restart

@@ -16,6 +16,8 @@ pub async fn run(bind: Ipv4Addr, tcp_port: u16, public_key: [u8; 32]) {
     let name = nix::unistd::gethostname()
         .ok()
         .and_then(|h| h.into_string().ok())
+        // macOS names itself `Some-Mac.local`.
+        .map(|h| h.strip_suffix(".local").unwrap_or(&h).to_owned())
         .unwrap_or_else(|| "PC".to_owned());
     let beacon = Beacon {
         flags: 0,

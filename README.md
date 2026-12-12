@@ -51,6 +51,10 @@ Not done yet: following the Surface's rotation (portrait mode).
 - An NVIDIA GPU with NVENC, used through FFmpeg.
 - PipeWire.
 
+**Or a Mac** (experimental, without touch)
+- Apple silicon with a recent macOS (tested on macOS 27.2). `just mac-app` builds `target/annexd.app`; it needs the
+  Screen Recording permission. The virtual monitor uses a private macOS API.
+
 **Surface RT**
 - Linux with a kernel that has the `tegra_vde` decoder driver.
 - rtshell, a Smithay-based Wayland compositor that can show YU12 dmabufs on the overlay plane.

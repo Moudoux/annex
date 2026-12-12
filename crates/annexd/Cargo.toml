@@ -10,21 +10,35 @@ publish.workspace = true
 [dependencies]
 annex-proto.workspace = true
 annex-keys.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync", "signal", "io-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+nix = { workspace = true, features = ["time", "poll", "hostname", "fs"] }
+getrandom = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
 reis.workspace = true
 zbus.workspace = true
 futures-util.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync", "signal", "io-util"] }
-tracing.workspace = true
-tracing-subscriber.workspace = true
 tracing-journald.workspace = true
 wayland-client.workspace = true
 wayland-backend.workspace = true
 wayland-scanner.workspace = true
 pipewire.workspace = true
 ffmpeg-next = { workspace = true, features = ["codec", "format"] }
-nix = { workspace = true, features = ["time", "poll", "hostname", "fs"] }
-getrandom = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-video-toolbox.workspace = true
+objc2-screen-capture-kit.workspace = true
 
 [lints]
 workspace = true

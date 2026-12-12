@@ -1,4 +1,4 @@
-//! Debug picture source (`ANNEX_TEST_SOURCE`), used instead of KWin to measure the stream
+//! Debug picture source (`ANNEX_TEST_SOURCE`), used instead of the virtual monitor to measure the stream
 //! path without a desktop (a locked session paints nothing on the virtual output):
 //! - a path: a raw bgr0 1366x768 clip (such as M0's `clip.bgr0`), looped at 60 Hz;
 //! - `pattern`: a synthetic moving pattern at 60 Hz.
@@ -53,7 +53,10 @@ impl TestSource {
             }
             Source::Clip { frames, count }
         };
-        info!(spec, "test source instead of KWin (debugging)");
+        info!(
+            spec,
+            "test source instead of the virtual monitor (debugging)"
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
