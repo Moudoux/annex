@@ -19,7 +19,8 @@ Cargo workspace (PLAN.md section 5):
 - `crates/annex-keys`: key store (`~/.local/state/<app>/`: `key`, `peers`, secrets). std only,
   armv7 too.
 - `crates/annexd`: PC daemon. `screencast.rs` (zkde virtual output), `capture.rs` (PipeWire,
-  encodes in the process callback), `encode.rs` (NVENC settings), `sender.rs` (packetise, pace,
+  encodes in the process callback), `encode.rs` (NVENC settings), `refine.rs` (encodes a coarse picture
+  again while the screen is still; pure logic, Linux only), `sender.rs` (packetise, pace,
   answer NACKs, keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
   notification), `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
   macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast` with the same

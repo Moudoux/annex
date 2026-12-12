@@ -4,7 +4,8 @@
 
 use std::time::Instant;
 
-use ffmpeg_next::{Dictionary, Packet, Rational, codec, encoder, format, frame, picture};
+use ffmpeg_next::packet::side_data;
+use ffmpeg_next::{Dictionary, Packet, Rational, codec, encoder, ffi, format, frame, picture};
 
 use crate::Result;
 use crate::sender::EncodedFrame;
@@ -20,6 +21,8 @@ pub struct Encoder {
     width: usize,
     height: usize,
     first_us: Option<u64>,
+    /// Average QP of the last frame, as NVENC reports it.
+    last_qp: Option<f32>,
 }
 
 impl Encoder {
@@ -66,6 +69,7 @@ impl Encoder {
             width: width.into(),
             height: height.into(),
             first_us: None,
+            last_qp: None,
         })
     }
 
@@ -89,6 +93,31 @@ impl Encoder {
             dst[y * dst_stride..y * dst_stride + row]
                 .copy_from_slice(&src[y * stride..y * stride + row]);
         }
+        self.submit(capture_us, force_keyframe, t0)
+    }
+
+    /// Encode the last picture again: each time at a lower QP while the rate control has bits
+    /// to spare, so a coarse picture becomes clean.
+    pub fn repeat(
+        &mut self,
+        capture_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedFrame>> {
+        self.submit(capture_us, force_keyframe, Instant::now())
+    }
+
+    /// Average QP of the last encoded frame (H.264: 0-51, lower is better).
+    pub fn last_qp(&self) -> Option<f32> {
+        self.last_qp
+    }
+
+    /// Encode what is in `self.frame`.
+    fn submit(
+        &mut self,
+        capture_us: u64,
+        force_keyframe: bool,
+        t0: Instant,
+    ) -> Result<Option<EncodedFrame>> {
         let first = *self.first_us.get_or_insert(capture_us);
         self.frame
             .set_pts(Some(capture_us.saturating_sub(first) as i64));
@@ -105,6 +134,12 @@ impl Encoder {
             }) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
+        self.last_qp = self
+            .packet
+            .side_data()
+            .find(|d| d.kind() == side_data::Type::QualityStats)
+            .and_then(|d| d.data().first_chunk::<4>().copied())
+            .map(|b| u32::from_le_bytes(b) as f32 / ffi::FF_QP2LAMBDA as f32);
         let data = self.packet.data().ok_or("empty packet")?.to_vec();
         Ok(Some(EncodedFrame {
             data,

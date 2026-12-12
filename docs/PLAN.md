@@ -240,6 +240,11 @@ PC (annexd)                                          Surface (annex)
   source (a locked session paints nothing on the virtual output); `ANNEX_LOG=debug`.
 - Frames only when KWin sends them (damage). On no new frame for 1 s send a small
   keep-alive so the Surface knows the link is up.
+- A coarse picture is refined (`refine.rs`, built 2026-12-12, Linux only so far): a sudden large change hits the
+  VBV, so its frame has QP ~29 (37 dB) and would stay until the next change. When nothing new came for 50 ms
+  and NVENC's average QP of the last frame is above 12, the same picture is encoded again every ~17 ms until it is
+  at 12 or below (at most 20 times; measured 11-12 times, ~250 KB, 48 dB). Drags and small changes (cursor, typing)
+  run at QP ~5 and get no repeats. Not a forced keyframe: that makes the picture worse (the VBV again).
 - Input: `ConnectToEIS` -> libei. KWin's "eis absolute device" (touch + absolute pointer)
   has one region per output, `mapping_id` = output name (`Virtual-annex`), in global logical
   pixels; KWin rebuilds the device when outputs change. Touch positions arrive normalised

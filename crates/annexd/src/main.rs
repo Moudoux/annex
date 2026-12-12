@@ -11,6 +11,9 @@ compile_error!("annexd runs on Linux (KDE Plasma) and macOS");
 mod beacon;
 mod clock;
 mod pipeline;
+// Linux only so far: VideoToolbox gives no QP, and repeats are not measured there.
+#[cfg(target_os = "linux")]
+mod refine;
 mod sender;
 mod session;
 mod testsrc;

@@ -1,5 +1,25 @@
 # Next session
 
+Updated 2026-12-12 late evening (on the PC): **image quality: cause found, two fixes built, not tried by
+the user yet**; annexd 0.1.0-2 has the second one (scripts in `scratch/quality/`; its clips are deleted, `gen.py` and `cut.py` make them again). The user saw
+purple/green patches in flat translucent areas after dragging a window, with the Mac and the Linux daemon.
+- **Likely cause: the Surface sent its panel 6 bits per colour.** `DC_DISP_DISP_COLOR_CONTROL` read on the device:
+  0x100 = `BASE_COLOR_SIZE_666`; the panel (ltl106al01) is declared 8 bpc. Switched live to 8 bits
+  (`dc_color.py 8bit`, root, /dev/mem) the user says "I think it looks better": one look, not a blind comparison.
+  **Fix: kernel 7.0.1-8** (surface-rt `build/kernel/0036-drm-grate-rgb-8-bits-per-color.patch`; the compiled driver is
+  `drm/grate`, not `drm/tegra`), built and staged in `/tmp/pkgs/srt/surface`, not installed or booted.
+- **Drags are not an encoder problem on Linux**: annexd's `encode.rs` on a scripted drag: Y PSNR at the stop 57.1 dB
+  (gradient) / 50.8 (grainy photo), chroma 55.7-57 dB, QP 5; the same picture 1-19 more times changes nothing
+  (7-10 KB each); preset p4 or spatial AQ < 1 dB. tegra_vde = FFmpeg bit-exact on all 1540 frames of three NVENC streams.
+  VideoToolbox not tested.
+- **Separate: sudden large changes stayed rough** (VBV: first frame ~100 KB, 37.1 dB, QP ~29). **Fix: `refine.rs`**
+  (PLAN 4.3). Real `capture.rs` on a fake PipeWire source (`captest.sh`): full change 37.1 -> 48.0 dB with 11 repeats
+  in 235 ms, 248 KB; six cursor-sized changes and a 1-s drag: no repeats. `just check` passes. Not run with KWin or the
+  Surface. A forced keyframe makes a clean photo picture worse (50 -> 37 dB).
+- Open: macOS has no refinement (VideoToolbox gives no QP; needs measuring on the Mac); a keyframe requested while the
+  screen is still and the picture is good still waits for the next change.
+Before that:
+
 Updated 2026-12-12 ~22:00 (on the Mac): **annexd runs on macOS** (PLAN 4.7).
 Paired with the Surface (its annex unchanged) and streaming over Wi-Fi on both ends: moving window 59-60 fps,
 6.5-7.2 Mbit/s, encode p50 11.4-12.3 ms, capture->sent p50 12.4-13.2 / p99 16.5-17.2 ms, a few NACKs per 10 s, no

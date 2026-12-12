@@ -1,15 +1,18 @@
 //! PipeWire capture of KWin's virtual output node, SHM BGRx (PLAN 4.3), encoded on the
 //! PipeWire thread: NVENC copies the picture to the GPU itself, so annexd makes one copy
-//! into the encoder's frame and nothing else.
+//! into the encoder's frame and nothing else. The same thread encodes a coarse picture again
+//! while the screen stays still ([`crate::refine`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
+use pw::loop_::Timeout;
 use pw::properties::properties;
 use pw::spa;
 use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
@@ -20,7 +23,8 @@ use tracing::{debug, info};
 use crate::Result;
 use crate::clock::now_us;
 use crate::encode::Encoder;
-use crate::sender::Input;
+use crate::refine::Refine;
+use crate::sender::{EncodedFrame, Input};
 
 pub struct Capture {
     quit: pw::channel::Sender<()>,
@@ -81,6 +85,39 @@ struct Data {
     /// Set on failure; the main loop quits and `run` returns it.
     error: Rc<RefCell<Option<String>>>,
     counts: Counts,
+    refine: Refine,
+    /// When to encode the last picture again.
+    repeat_at: Option<Instant>,
+}
+
+impl Data {
+    /// Send what the encoder returned. False when the capture should stop: it failed, or the
+    /// sender is gone (the session is over).
+    fn send(&mut self, encoded: Result<Option<EncodedFrame>>) -> bool {
+        match encoded {
+            Ok(Some(f)) => self.out.send(Input::Frame(f)).is_ok(),
+            Ok(None) => true,
+            Err(e) => {
+                *self.error.borrow_mut() = Some(format!("encode: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Encode the last picture again if it is time and nothing new came. False: stop.
+    fn repeat_if_due(&mut self) -> bool {
+        if self.repeat_at.is_none_or(|t| Instant::now() < t) {
+            return true;
+        }
+        let key = self.force_key.swap(false, Ordering::AcqRel);
+        let encoded = self.encoder.repeat(now_us(), key);
+        self.repeat_at = self
+            .refine
+            .repeated(self.encoder.last_qp())
+            .map(|d| Instant::now() + d);
+        self.counts.repeated += 1;
+        self.send(encoded)
+    }
 }
 
 /// Process-callback outcomes, logged at debug level every 5 s.
@@ -91,6 +128,7 @@ struct Counts {
     no_buffer: u32,
     empty: u32,
     encoded: u32,
+    repeated: u32,
 }
 
 impl Counts {
@@ -102,6 +140,7 @@ impl Counts {
                 no_buffer = self.no_buffer,
                 empty = self.empty,
                 encoded = self.encoded,
+                repeated = self.repeated,
                 "pipewire process"
             );
             *self = Counts {
@@ -126,8 +165,9 @@ fn run(
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
 
-    let ml = mainloop.clone();
-    let _quit = quit_rx.attach(mainloop.loop_(), move |()| ml.quit());
+    let quit = Rc::new(Cell::new(false));
+    let q = quit.clone();
+    let _quit = quit_rx.attach(mainloop.loop_(), move |()| q.set(true));
 
     let stream = pw::stream::StreamBox::new(
         &core,
@@ -139,7 +179,7 @@ fn run(
         },
     )?;
 
-    let data = Data {
+    let data = Rc::new(RefCell::new(Data {
         encoder,
         width: width.into(),
         height: height.into(),
@@ -148,17 +188,18 @@ fn run(
         out,
         error: Rc::new(RefCell::new(None)),
         counts: Counts::default(),
-    };
-    let error = data.error.clone();
-    let ml_err = mainloop.clone();
-    let ml_err2 = mainloop.clone();
+        refine: Refine::default(),
+        repeat_at: None,
+    }));
+    let error = data.borrow().error.clone();
+    let (quit_state, quit_process) = (quit.clone(), quit.clone());
     let _listener = stream
-        .add_local_listener_with_user_data(data)
+        .add_local_listener_with_user_data(data.clone())
         .state_changed(move |_, d, old, new| {
             debug!("pipewire stream {old:?} -> {new:?}");
             if let pw::stream::StreamState::Error(e) = new {
-                *d.error.borrow_mut() = Some(format!("pipewire stream: {e}"));
-                ml_err.quit();
+                *d.borrow().error.borrow_mut() = Some(format!("pipewire stream: {e}"));
+                quit_state.set(true);
             }
         })
         .param_changed(|_, d, id, param| {
@@ -171,6 +212,7 @@ fn run(
                 return;
             }
             let size = info.size();
+            let mut d = d.borrow_mut();
             d.format_ok = matches!(info.format(), VideoFormat::BGRx | VideoFormat::BGRA)
                 && size.width == d.width
                 && size.height == d.height;
@@ -189,6 +231,7 @@ fn run(
             );
         })
         .process(move |stream, d| {
+            let mut d = d.borrow_mut();
             d.counts.calls += 1;
             d.counts.tick();
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -215,7 +258,7 @@ fn run(
             }
             let Some(bytes) = plane.data() else {
                 *d.error.borrow_mut() = Some("buffer not mapped (dmabuf offered?)".into());
-                ml_err2.quit();
+                quit_process.set(true);
                 return;
             };
             let Some(pixels) = bytes.get(offset..offset + size) else {
@@ -227,18 +270,14 @@ fn run(
                 d.width as usize * 4
             };
             let key = d.force_key.swap(false, Ordering::AcqRel);
-            match d.encoder.encode(pixels, stride, capture_us, key) {
-                Ok(Some(f)) => {
-                    d.counts.encoded += 1;
-                    if d.out.send(Input::Frame(f)).is_err() {
-                        ml_err2.quit(); // sender gone: session over
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    *d.error.borrow_mut() = Some(format!("encode: {e}"));
-                    ml_err2.quit();
-                }
+            let encoded = d.encoder.encode(pixels, stride, capture_us, key);
+            if matches!(encoded, Ok(Some(_))) {
+                d.counts.encoded += 1;
+            }
+            let qp = d.encoder.last_qp();
+            d.repeat_at = d.refine.picture(qp).map(|t| Instant::now() + t);
+            if !d.send(encoded) {
+                quit_process.set(true);
             }
         })
         .register()?;
@@ -252,7 +291,24 @@ fn run(
         &mut params,
     )?;
     debug!(node, "pipewire stream connecting");
-    mainloop.run();
+    // Instead of `mainloop.run()`, to wake up for a repeat only when one is due.
+    while !quit.get() {
+        let due = data.borrow().repeat_at;
+        let timeout = match due {
+            // Whole milliseconds, rounded up: not early, so no busy loop.
+            Some(t) => Timeout::Finite(
+                t.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+            ),
+            None => Timeout::Infinite,
+        };
+        let r = mainloop.loop_().iterate(timeout);
+        if r < 0 && r != -nix::libc::EINTR {
+            return Err(format!("pipewire loop: error {r}").into());
+        }
+        if !quit.get() && !data.borrow_mut().repeat_if_due() {
+            break;
+        }
+    }
     let _ = stream.disconnect();
     match error.take() {
         Some(e) => Err(e.into()),
