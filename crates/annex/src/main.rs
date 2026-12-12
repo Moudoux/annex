@@ -1,11 +1,12 @@
 //! annex: the Surface RT app (M3, PLAN 4.4). Finds annexd, pairs, decodes the stream on
 //! tegra_vde and shows it under rtshell; touch goes back to the PC.
 //!
-//! Built step by step (PLAN 7, M3). So far (step 2, display):
-//! - `annex [--seconds N] [--trace FILE] [--headless] [--verify DIR]`: discover annexd (or
+//! Built step by step (PLAN 7, M3 and M4):
+//! - `annex [--stats] [--seconds N] [--trace FILE] [--headless] [--verify DIR]`: discover annexd (or
 //!   `ANNEX_PC=host[:port]`), pair (the code is logged; accept on the PC), receive, decode on
 //!   tegra_vde, show fullscreen under rtshell ([`display`]), and log statistics every 5 s and
-//!   every loss burst. `--trace FILE`: one CSV line per frame (timeline and fate).
+//!   every loss burst, and a summary line per session ([`summary`]). `--stats`: the 5-second
+//!   statistics also in the journal (started from Home). `--trace FILE`: one CSV line per frame (timeline and fate).
 //!   `--headless`: no window (step 1). Debug: `--fifo` / `--scheduler`: a timer-driven policy
 //!   ([`fifo`], or the adaptive playout delay [`pacing`]) instead of the mailbox; env
 //!   `ANNEX_MARGIN_MS` (how long before its vblank they commit), `ANNEX_PLAYOUT_MS` (with
@@ -22,7 +23,7 @@
 //!
 //! Logs go to stderr; started from rtshell's Home (stderr is rtshell's log file, not a
 //! terminal, and not over SSH) to the journal, without the 5-second statistics unless
-//! `ANNEX_LOG` asks for them (target `annex::stats`).
+//! `--stats` or `ANNEX_LOG` asks for them (target `annex::stats`); session summaries always.
 //! Key store: `~/.local/state/annex/` (`ANNEX_STATE_DIR` to act as a new device).
 
 mod bench;
@@ -37,6 +38,7 @@ mod pacing;
 mod replay;
 mod stats;
 mod status;
+mod summary;
 mod touch;
 mod verify;
 
@@ -83,6 +85,8 @@ pub struct Shared {
     pub session: AtomicU64,
     /// A tap on a status screen that offers to try again (Rejected).
     pub retry: AtomicBool,
+    /// The current session's display totals for its summary line ([`summary`]).
+    pub summary: Mutex<summary::Totals>,
 }
 
 impl Shared {
@@ -106,7 +110,7 @@ struct Args {
     fifo: bool,
 }
 
-const USAGE: &str = "usage: annex [--seconds N] [--trace FILE] [--headless | --fifo | --scheduler] [--no-circles] [--verify DIR] | \
+const USAGE: &str = "usage: annex [--stats] [--seconds N] [--trace FILE] [--headless | --fifo | --scheduler] [--no-circles] [--verify DIR] | \
                      annex --bench-crypto [DATAGRAMS] | \
                      annex --replay TRACE [--margin-ms M] [--depth N] [--trim-s S] | \
                      annex --replay TRACE --scheduler [--margin-ms M] [--playout-ms D] [--budget N] \
@@ -131,6 +135,8 @@ fn parse_args() -> Result<Args> {
             "--verify" => args.verify = Some(it.next().ok_or("--verify needs a directory")?.into()),
             "--trace" => args.trace = Some(it.next().ok_or("--trace needs a file")?.into()),
             "--headless" => args.headless = true,
+            // Read by `init_logging` (before the arguments are parsed).
+            "--stats" => {}
             "--no-circles" => args.no_circles = true,
             "--scheduler" => args.scheduler = true,
             "--fifo" => args.fifo = true,
@@ -187,6 +193,11 @@ fn parse_args() -> Result<Args> {
     Ok(args)
 }
 
+/// `--stats`: the 5-second statistics also when logging to the journal.
+fn stats_flag() -> bool {
+    std::env::args().skip(1).any(|a| a == "--stats")
+}
+
 /// Started from rtshell's Home rather than a terminal or SSH: log to the journal.
 fn log_to_journal() -> bool {
     use std::io::IsTerminal;
@@ -199,8 +210,12 @@ fn init_logging() {
     if log_to_journal()
         && let Ok(journald) = tracing_journald::layer()
     {
-        let filter =
-            env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info,annex::stats=off"));
+        let default = if stats_flag() {
+            "info"
+        } else {
+            "info,annex::stats=off"
+        };
+        let filter = env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new(default));
         tracing_subscriber::registry()
             .with(filter)
             .with(journald.with_syslog_identifier("annex".into()))

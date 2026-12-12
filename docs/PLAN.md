@@ -482,6 +482,8 @@ Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the u
 2. `annex --stats`: **the 5-s statistics lines (also when started from Home) plus a per-session summary**
    on exit and on each lost session (frames shown, skips + repeats per 10 s, capture->shown p50/p99,
    loss/NACK totals). No on-screen overlay (it would take the video out of direct scanout).
+   **Built 2026-12-12** (next-session "M4 step 2"): skips, repeats and latency are reported apart for
+   the first 5 s of video (the start-up burst: ~12 skips, ~240 ms) and after it.
 3. Loss and reconnect tuning: Wi-Fi power save off while streaming (NetworkManager D-Bus if
    unprivileged, PLAN 4.4), after a loss try the last address at once, a beacon probe at launch, a Bye
    on SIGTERM; a 10-minute Wi-Fi run before and after (the 60 ms NACK give-up).

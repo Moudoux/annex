@@ -27,7 +27,7 @@ Cargo workspace (PLAN.md section 5):
 - `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
   window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images, fade timing and the taps-only rule `Tracker`; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
   presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
-  trace, runs on the PC), `stats.rs`, `connection.rs` (the connection thread: search -> pair -> stream -> lost,
+  trace, runs on the PC), `stats.rs`, `summary.rs` (per-session summary line), `connection.rs` (the connection thread: search -> pair -> stream -> lost,
   retries, per-session threads), `status/` (status screens: `Screen` texts/layout, `font.rs` bitmap font from
   `font.bin`, baked by `crates/annex/fonts/bake.py`), `annex.desktop` (installed on the Surface in
   `~/.local/share/applications`).
@@ -54,7 +54,8 @@ Cargo workspace (PLAN.md section 5):
   Over SSH the window needs `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1`;
   `scratch/m3/display/run.sh clip|motion SECS NAME [args]` runs it with a trace and fetches rtshell's log
   (`analyze.py` summarises a trace; `ui.sh NAME` adds Control Center and Home and back through rtshell's input
-  scripts). annex debug: `--headless`, `--fifo`, `--scheduler`, `--no-circles`, `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`,
+  scripts). annex: `--stats` (5-s statistics also in the journal; a `session N summary` line is always
+  logged). annex debug: `--headless`, `--fifo`, `--scheduler`, `--no-circles`, `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`,
 `ANNEX_CIRCLE_COMMIT=fold`; the default
   presentation is the mailbox (PLAN 4.4).
 

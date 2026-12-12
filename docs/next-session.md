@@ -1,5 +1,8 @@
 # Next session
 
+Updated 2026-12-12 ~16:15: **M4 step 1 committed as `b97fc71`; step 2 (`annex --stats`) built and tested,
+uncommitted** (block "M4 step 2" under "Start here"). Next: step 3 (loss and reconnect tuning). Before that:
+
 Updated 2026-12-12 ~16:05: **M4 step 1 built and tested, uncommitted** (block "M4 step 1" under "Start here"):
 `dist/annexd.service`, annexd stops cleanly on SIGTERM (Bye to the viewer). Not installed: the unit is
 installed and enabled with the step 4 package (arch-config `user-service annexd.service`). Next: step 2
@@ -46,6 +49,32 @@ with a broadcast beacon, touch from `annex-view` injected through the portal + l
 desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
+
+**M4 step 2 (2026-12-12 ~16:15; done, uncommitted).** PLAN 7 M4.2, as agreed: log lines + a per-session summary,
+no overlay.
+- **Code.** `summary.rs` (new, pure, 5 tests): `Histogram` (100 us buckets to 1 s + overflow, 40 KB, percentiles
+  to the bucket edge) and `Totals` (one session's display totals: frames shown; skips and repeats split into the
+  first 5 s after the first shown frame (`WARMUP_US`) and after; capture->shown histogram after the warm-up and
+  the warm-up's maximum), `line()` formats the summary with the receive counters. `Shared.summary` (Mutex):
+  the connection thread starts it with each session and, when the session ends (lost or quitting), logs
+  `session N summary: ...` (`connection::log_summary`: the receive thread's last counters, <= 50 ms old, if
+  they belong to that session). `display.rs` adds every presented frame (latency, repeats) and every skip
+  (mailbox replaced, policy dropped, discarded) of the current session. `--stats`: the 5-second lines also in
+  the journal (`main::stats_flag`, read before argument parsing); summaries are logged always (info).
+- **Why the warm-up split**: the first run's summary said p99 226 ms over 1110 frames; 12+ start-up frames
+  sat at exactly 226.29 ms (the mailbox at a high latency level until its 12 start-up skips drain it), so
+  whole-session percentiles mostly measured the start. Each start in these runs: 11-12 skips, max 237-249 ms
+  in the first 5 s.
+- **Tested** on 52/80 with the clip source (`ANNEX_TEST_SOURCE=scratch/m0/clip.bgr0`; logs `scratch/m4/`):
+  - over SSH, 60 s with an annexd SIGTERM + restart at ~20 s: session 1 summary (lost) and session 2 summary
+    (at exit) both match the sum of their 5-second lines (skips 70 = 12+52+5+1, repeats 13). Session 1 had a
+    real bad window (52 skips, Wi-Fi gaps 61 ms); session 2: 10 events per 10 s at p50 46 ms (the open
+    "latency level" issue below, not this step);
+  - journal mode (stderr not a terminal, no `SSH_CONNECTION`, as from Home): without `--stats` only the
+    summary (`journalctl --user -t annex` on the Surface): 0.00 events per 10 s after the warm-up, p50 55.3
+    p99 55.4 ms; with `--stats` the 5-second lines too, summary 2.10 per 10 s (1 skip + 1 repeat), p50 50.7
+    p99 50.8 ms.
+- Headless sessions log "no frame shown" (no display totals).
 
 **M4 step 1 (2026-12-12 ~16:05; done, uncommitted).** PLAN 7 M4.1.
 - **Idle cost** (annexd running, no viewer, 60 s, `/proc` sampling): **CPU < 1 tick in 60 s (< 0.02 % of a

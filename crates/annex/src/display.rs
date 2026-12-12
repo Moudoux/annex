@@ -503,6 +503,15 @@ impl Display {
 }
 
 impl App {
+    /// A skipped frame, for the session summary.
+    fn summary_skip(&self, f: &Frame) {
+        self.shared
+            .summary
+            .lock()
+            .unwrap()
+            .skipped(f.session, now_us());
+    }
+
     fn message(&mut self, m: ToDisplay) {
         match m {
             ToDisplay::Buffers { layout, planes } => self.create_buffers(layout, planes),
@@ -526,6 +535,7 @@ impl App {
                 }
                 if let Some(old) = self.mailbox.replace(f) {
                     self.stats.replaced += 1;
+                    self.summary_skip(&old);
                     self.shared.release(old.buffer);
                     self.trace(&old, None, None, None, "replaced");
                 }
@@ -624,6 +634,7 @@ impl App {
         for id in t.dropped {
             if let Some(f) = self.waiting.remove(&id) {
                 self.stats.replaced += 1;
+                self.summary_skip(&f);
                 self.shared.release(f.buffer);
                 self.trace(&f, None, None, None, "dropped");
             }
@@ -1213,22 +1224,30 @@ impl PresentationTimeHandler for App {
                 t.saturating_sub(lost) as f64 / 1000.0
             );
         }
+        let latency = c.frame.capture_us.map(|cap| t.saturating_sub(cap) as u32);
         let s = &mut self.stats;
         s.shown += 1;
         s.refresh_ns = refresh;
-        if let Some(cap) = c.frame.capture_us {
-            s.shown_us.push(t.saturating_sub(cap) as u32);
+        if let Some(l) = latency {
+            s.shown_us.push(l);
         }
         s.commit_shown_us
             .push(t.saturating_sub(c.committed_us) as u32);
+        let mut repeats = 0;
         if let Some((pseq, pcap)) = self.last_shown {
             let dc = (c.frame.capture_pc_us.saturating_sub(pcap) as f64 / SOURCE_PERIOD_US).round()
                 as u64;
             let ds = seq.saturating_sub(pseq);
             if (1..=3).contains(&dc) && ds > dc {
-                s.repeats += ds - dc;
+                repeats = ds - dc;
+                s.repeats += repeats;
             }
         }
+        self.shared
+            .summary
+            .lock()
+            .unwrap()
+            .shown(c.frame.session, t, latency, repeats);
         if c.planned.is_some_and(|p| (seq as i64) > p) {
             s.slipped += 1;
         }
@@ -1271,6 +1290,7 @@ impl PresentationTimeHandler for App {
             .any(|o| o.frame.key() == f);
         if !carried_on && self.shown_frame.is_none_or(|s| s < f) {
             self.stats.discarded += 1;
+            self.summary_skip(&c.frame);
             self.trace(&c.frame, Some(c.committed_us), None, c.planned, "discarded");
         }
     }

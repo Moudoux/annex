@@ -27,9 +27,10 @@ use tracing::{info, warn};
 use crate::clock::now_us;
 use crate::decode::worker::DisplayTx;
 use crate::display::ToDisplay;
-use crate::net::receive::Job;
+use crate::net::receive::{Counters, Job};
 use crate::net::{self, ClockSync, ConnectError, Session};
 use crate::status::Screen;
+use crate::summary;
 use crate::{Error, Shared};
 
 /// After Busy: annexd frees a dead session after 3 s of silence (ours, after a Wi-Fi drop or
@@ -73,6 +74,21 @@ impl Ui {
             let _ = tx.send(ToDisplay::Video(generation));
         }
     }
+}
+
+/// The ended session's summary line. Frames of it the display still presents are left out
+/// (the totals now belong to no session).
+fn log_summary(shared: &Shared, generation: u64) {
+    let totals = std::mem::take(&mut *shared.summary.lock().unwrap());
+    // The receive thread has ended: its last published counters (at most 50 ms old) stay
+    // until the next session starts. None published (a session shorter than that): zeros.
+    let c = *shared.recv.lock().unwrap();
+    let c = if c.session == generation {
+        c
+    } else {
+        Counters::default()
+    };
+    info!("{}", summary::line(&totals, &c, now_us()));
 }
 
 /// Sleep `d` unless the app stops first (then `false`).
@@ -137,6 +153,7 @@ pub fn run(
             Ok(s) => {
                 ui.show(Screen::Connected { pc: name.clone() });
                 let generation = shared.session.fetch_add(1, Ordering::AcqRel) + 1;
+                *shared.summary.lock().unwrap() = summary::Totals::new(generation, now_us());
                 ui.video(generation);
                 let t = Instant::now();
                 let end = run_session(s, generation, shared, &jobs);
@@ -144,6 +161,7 @@ pub fn run(
                     "session {generation} ended after {:.1} s: {end}",
                     t.elapsed().as_secs_f64()
                 );
+                log_summary(shared, generation);
                 lost = Some(name);
             }
             Err(ConnectError::Stopped) => break,
