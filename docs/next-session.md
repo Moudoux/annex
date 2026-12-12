@@ -1,5 +1,34 @@
 # Next session
 
+Updated 2026-12-12 ~18:20 (both packages installed): **the user applied `taskpod main.task -r annex` at 18:16:50**:
+annexd 0.1.0-1 installed, `annexd.service` enabled and active. Its first starts failed with `Address already in use`
+(Claude's dev `just daemon-clip` held 47801); `Restart=on-failure` brought it up after the dev daemon stopped (restart
+counter 4). **Packaged annex from Home -> packaged annexd (KWin capture)**: first screen 325 ms, first frame 469 ms
+after start; annexd: virtual output in 14 ms, "touch input ready in 3.28 s" with `restored=true` (no dialog; the
+dev build took 14 ms: the portal was slow on the service's first session, not checked further); idle desktop, so
+13 frames in 11.9 s (1.3 fps, as expected); viewer disconnected on annex's SIGTERM, annexd stays active.
+Before that:
+
+Updated 2026-12-12 ~18:20: **annex 0.1.0-1 installed on the Surface by the user and checked**: pacman.log shows
+`pacman -Syu --needed annex` (annex + the 15 ALARM upgrades), surface-rt-ldd hook quiet, `pacman -Qk annex` 10 files 0
+missing, hand-installed .desktop gone; Home's "All apps" lists one annex (monitor icon); tapping it started
+`/usr/bin/annex` (journal), against `just daemon-clip`: handshake 7.6 ms, **first frame 716 ms after start**,
+13.6 % of a core, SIGTERM -> clean exit. Session summary (57.7 s, a screenshot taken ~8 s in): after the first 5 s
+skips 5 + repeats 4 = 1.71 per 10 s, capture->shown p50 75.6 / p99 91.8 ms; first 5 s 8 skips; 0 frames lost
+(7 datagrams NACK-repaired). Too short to judge the < 1 per 10 s gate (the come-down rule needs 10-s windows,
+plus the screenshot stall); a 10-minute run would tell. Running rtshell is the dev build
+`~/rtshell/rtshell-annex` (pid 8110, started before the upgrade), not the package's `/usr/bin/rtshell`. PC: annexd
+package still not installed (`taskpod main.task -r annex`, user). Before that:
+
+Updated 2026-12-12 ~18:10 (Surface side prepared): `make-repo.sh` built annex 0.1.0-1 from GitHub `5c0a7c1`
+(31 s; [surface] now annex 0.1.0-1, linux-surface-rt 7.0.1-7, mesa-grate 26.2.3-34, rtshell 0.1.0-7,
+surface-rt-tools 1-4); `check-updates.sh`: **SAFE** (-Syu also upgrades 15 ALARM packages: dolphin/konsole/kio-extras
+26.12.0, qt6-base 6.12.1-2, libglvnd 1.7.1, libxkbcommon 1.13.3, wireplumber 0.5.21, llvm-libs 23.1.7, ...).
+`surface/` and `install-annex.sh` copied to `/tmp/pkgs/srt/` on the Surface (sha256 match). **Waiting for the user**:
+`sudo sh /tmp/pkgs/srt/install-annex.sh`, then `rm ~/.local/share/applications/annex.desktop`; then check: annex from
+Home starts `/usr/bin/annex` (`journalctl --user -t annex`), rtshell still fine after the qt/xkbcommon/libglvnd
+upgrades. PC: `taskpod main.task -r annex` (user). Since then, `8d10459` added a README (pushed). Before that:
+
 Updated 2026-12-12 ~18:30: **M4 step 4 committed (the commit "M4 step 4: PKGBUILDs ..."), pushed to the new
 public repo github.com/Moudoux/annex** (remote `origin`, HTTPS; history rewritten to the noreply author first, see the
 "M4 step 4" block). Both package pins (arch-config `arch/versions.yaml` `github.annex.commit`, surface-rt
