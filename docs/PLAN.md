@@ -282,9 +282,19 @@ PC (annexd)                                          Surface (annex)
   the Wayland buffer uses a viewport or the crop (checked in milestone 0).
 - Touch: `wl_touch` down/motion/up/frame/cancel -> normalised positions -> control channel.
   Each contact gets a feedback circle like Windows 8: a soft translucent disc that appears
-  at once under the finger, follows it, and fades and shrinks out over ~250 ms after lift.
-  Drawn in a small wl_subsurface (one per contact, ~80x80 px, ARGB). rtshell composites
-  only while a circle is shown; otherwise the video stays in direct scanout.
+  at once where the finger lands and fades and shrinks out over 250 ms after lift.
+  **Circles for taps and touch starts only (decided 2026-12-12 by the user, after measuring)**:
+  the circle stays pinned at the down point; once the finger is more than 10 px from it the
+  circle fades at once and that contact shows nothing more; each contact on its own; no hold
+  limit (`circles::Tracker`). Why: circles that followed a dragging finger cost the video 5-10x
+  more skips+repeats (16.5-28 vs 2-5.5 per 10 s) and rtshell ~20 % instead of ~12 % of a core,
+  mechanism not found; with the rule drags measure like no circles (0-2 per 10 s, rtshell 14 %).
+  Circles that do show (taps) cost rtshell +7-9 % of a core while shown, the video nothing
+  measurable. Drawn in small wl_subsurfaces (one per circle, 80x80 px, ARGB SHM, images drawn
+  once); a change gets a bare parent commit at once (default since 2026-12-12: folding it into
+  the next video commit measured no better and shows the circle a vblank later: 24 vs 39 ms
+  after a tap). rtshell composites only while a circle is shown; otherwise the video stays in
+  direct scanout.
 - Status screen when not streaming: "Looking for your PC…", the pairing code, "Connected"
   -> video. Drawn with a minimal renderer (SHM is fine for these static screens).
 
@@ -430,6 +440,13 @@ thread, UDP thread: replay -> decrypt -> reassembly -> NACK), `decode/` (ported 
    (next-session "M3 step 2: display"). Gate: < 1 skip/repeat per 10 s.
 3. Touch + circles (ARGB SHM subsurfaces, 250 ms fade), edge mask (4.5.2). Measure touch ->
    injection p50 (< 10 ms), circle in the next vblank, video unaffected while touching.
+   **Done 2026-12-12** (next-session "Step 4 measurements", "Circles for taps only"): touch ->
+   injection p50 0.3-2.5 ms, p99 < 5.5 ms; circles for taps and touch starts only (4.4), shown
+   24 ms after a tap (p99 31 ms; "next vblank" can't hold: rtshell always has a flip pending
+   while video runs, so any commit shows two vblanks later); video while dragging 0-2 skips+repeats
+   per 10 s (no circles 0-10), rtshell 14 % of a core (no circles 12-13 %); taps with circles
+   0.75-4.5 except one run that hopped between latency states (24), rtshell 16.5-18.7 %;
+   `on_plane=1` throughout.
 4. Status screens ("Looking for your PC...", code, waiting for Accept, Rejected/Busy/timeout),
    reconnect after annexd restart / PC sleep, `.desktop` in `~/.local/share`. Measure launch ->
    first frame, reconnect time, CPU while searching.

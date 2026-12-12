@@ -87,8 +87,8 @@ impl Touches {
         }
     }
 
-    /// The contacts down now: (protocol id, surface position), for the touch circles.
-    #[allow(dead_code)] // step 3: touch circles
+    /// The contacts down now: (protocol id, surface position).
+    #[cfg(test)]
     pub fn active(&self) -> impl Iterator<Item = (u8, (f64, f64))> + '_ {
         self.active.iter().map(|a| (a.id, a.pos))
     }

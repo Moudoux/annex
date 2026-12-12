@@ -24,15 +24,18 @@
 //!   control channel. sctk hands over a whole `wl_touch.frame` inside one dispatch but has no
 //!   frame callback, so the frame is sent from a calloop idle callback queued by its first
 //!   event (right after the dispatch). Touches before the session exists are dropped.
-//! - Touch circles ([`crate::circles`]): one small ARGB SHM subsurface per contact (sync mode,
-//!   empty input region), reused; all images drawn once into one pool. They are reconciled
-//!   with the touches in the same idle callback. A subsurface's state (sync mode) and position
-//!   only apply on a parent commit: while video flows the change rides on the next video
-//!   commit (an extra commit makes rtshell render off its cadence, which the mailbox follows:
-//!   measured 88 vs 14 replaced frames per 60 s of dragging); with no video for 40 ms the
-//!   parent gets a bare commit (no buffer: the video stays). A 16 ms timer steps the fade while
-//!   one runs. `--no-circles` (debug) turns them off; `ANNEX_CIRCLE_COMMIT=bare` (debug)
-//!   always commits circle changes at once.
+//! - Touch circles ([`crate::circles`]): taps and touch starts only, pinned at the down point
+//!   (the rule is [`circles::Tracker`], fed by the wl_touch handlers). One small ARGB SHM
+//!   subsurface per circle (sync mode, empty input region), reused; all images drawn once into
+//!   one pool. They are brought in line with the tracker in the same idle callback. A
+//!   subsurface's state (sync mode) and position only apply on a parent commit: a change gets a
+//!   bare parent commit at once (no buffer: the video stays; it carries the current frame for
+//!   the accounting). With circles only for taps, bare commits cost the video no more than
+//!   folding them into the next video commit and show the circle a vblank sooner (next-session
+//!   "Circles for taps only"; when circles followed a drag, folding measured 88 vs 14 replaced
+//!   frames per 60 s in one run). A 16 ms timer steps the fade while one runs. Debug:
+//!   `--no-circles` turns them off; `ANNEX_CIRCLE_COMMIT=fold` makes changes ride on the next
+//!   video commit (a bare commit after 20 ms, or at once with no video for 40 ms).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -98,7 +101,8 @@ const MOD_LINEAR: u64 = 0;
 /// Commits without presentation feedback beyond which no more are made (rtshell stalled).
 const MAX_UNANSWERED: usize = 3;
 const VBLANK_US: u64 = 16_667;
-/// Circle changes wait for the next video commit if the last one is this recent (us).
+/// `ANNEX_CIRCLE_COMMIT=fold`: circle changes wait for the next video commit if the last one
+/// is this recent (us).
 const VIDEO_RECENT_US: u64 = 40_000;
 /// ...but at most this long (the video may have stopped).
 const CIRCLE_WAIT: Duration = Duration::from_millis(20);
@@ -171,11 +175,10 @@ pub struct Display {
 struct Slot {
     sub: wl_subsurface::WlSubsurface,
     surface: wl_surface::WlSurface,
-    /// The contact it follows (`None`: free).
-    contact: Option<u8>,
+    /// The circle it shows ([`circles::Circle::key`]; `None`: free).
+    key: Option<u64>,
     /// Position set (buffer top-left, surface px).
     at: Option<(i32, i32)>,
-    lifted_us: Option<u64>,
     /// Image attached (`None`: unmapped).
     shown: Option<usize>,
 }
@@ -190,6 +193,8 @@ struct CircleLayer {
     no_input: Region,
     slots: Vec<Slot>,
     fade_timer: bool,
+    /// The rule: which circles show (fed by the wl_touch handlers).
+    tracker: circles::Tracker,
 }
 
 /// User data for objects whose events (if any) we ignore.
@@ -228,8 +233,8 @@ struct App {
     circles_dirty_since: Option<u64>,
     circle_event_us: Option<u64>,
     circle_timer: bool,
-    /// `ANNEX_CIRCLE_COMMIT=bare`: never wait for a video commit.
-    circle_bare: bool,
+    /// `ANNEX_CIRCLE_COMMIT=fold` (debug): circle changes wait for the next video commit.
+    circle_fold: bool,
     window: Window,
     _inhibitor: Option<ZwpIdleInhibitorV1>,
     /// The default dmabuf feedback's verdict, once received.
@@ -359,7 +364,7 @@ impl Display {
             circles_dirty_since: None,
             circle_event_us: None,
             circle_timer: false,
-            circle_bare: std::env::var("ANNEX_CIRCLE_COMMIT").is_ok_and(|v| v == "bare"),
+            circle_fold: std::env::var("ANNEX_CIRCLE_COMMIT").is_ok_and(|v| v == "fold"),
             window,
             _inhibitor: inhibitor,
             feedback: None,
@@ -622,8 +627,8 @@ impl App {
         surface.commit();
     }
 
-    /// Bring the circles in line with the touches (and the fades with the clock); the change
-    /// rides on the next video commit, or gets a bare parent commit (see the module docs).
+    /// Bring the circles in line with the tracker (and the fades with the clock); the change
+    /// gets a bare parent commit (or, with `ANNEX_CIRCLE_COMMIT=fold`, rides on the next video commit).
     fn update_circles(&mut self, event_us: Option<u64>) {
         if !self.configured {
             return;
@@ -632,13 +637,13 @@ impl App {
             return;
         };
         let now = now_us();
-        let active: Vec<(u8, (f64, f64))> = self.touches.active().collect();
-        if layer.update(&active, now, self.window.wl_surface(), &self.qh) {
+        let shown = layer.tracker.circles(now);
+        if layer.update(&shown, self.window.wl_surface(), &self.qh) {
             if self.circles_dirty_since.is_none() {
                 self.circles_dirty_since = Some(now);
                 self.circle_event_us = event_us;
             }
-            let video_recent = !self.circle_bare
+            let video_recent = self.circle_fold
                 && self
                     .current
                     .is_some_and(|c| now.saturating_sub(c.committed_us) < VIDEO_RECENT_US);
@@ -649,22 +654,14 @@ impl App {
             }
         }
         let layer = self.circles.as_mut().expect("checked above");
-        let fading = layer
-            .slots
-            .iter()
-            .any(|s| s.contact.is_some() && s.lifted_us.is_some());
-        if fading && !layer.fade_timer {
+        if layer.tracker.fading() && !layer.fade_timer {
             layer.fade_timer = true;
             let r = self.handle.insert_source(
                 Timer::from_duration(Duration::from_millis(16)),
                 |_, _, app: &mut App| {
                     app.update_circles(None);
                     let layer = app.circles.as_mut().expect("timer only with circles");
-                    if layer
-                        .slots
-                        .iter()
-                        .any(|s| s.contact.is_some() && s.lifted_us.is_some())
-                    {
+                    if layer.tracker.fading() {
                         TimeoutAction::ToDuration(Duration::from_millis(16))
                     } else {
                         layer.fade_timer = false;
@@ -815,37 +812,37 @@ impl CircleLayer {
             no_input: Region::new(compositor)?,
             slots: Vec::new(),
             fade_timer: false,
+            tracker: circles::Tracker::default(),
         })
     }
 
-    /// Returns whether anything changed (the parent needs a commit).
+    /// Show `shown` (the tracker's circles); returns whether anything changed (the parent
+    /// needs a commit). Circles are pinned, so a slot's position is set once per circle.
     fn update(
         &mut self,
-        active: &[(u8, (f64, f64))],
-        now: u64,
+        shown: &[circles::Circle],
         parent: &wl_surface::WlSurface,
         qh: &QueueHandle<App>,
     ) -> bool {
-        // Contacts gone: their circles start fading.
-        for s in &mut self.slots {
-            if let Some(id) = s.contact
-                && s.lifted_us.is_none()
-                && !active.iter().any(|a| a.0 == id)
-            {
-                s.lifted_us = Some(now);
-            }
-        }
         let half = circles::SIZE / 2;
         let mut changed = false;
-        for &(id, (x, y)) in active {
-            let i = match self
-                .slots
-                .iter()
-                .position(|s| s.contact == Some(id) && s.lifted_us.is_none())
+        // Circles gone (faded): unmap and free their slots.
+        for s in &mut self.slots {
+            if let Some(key) = s.key
+                && !shown.iter().any(|c| c.key == key)
             {
+                s.surface.attach(None, 0, 0);
+                s.surface.commit();
+                s.key = None;
+                s.shown = None;
+                changed = true;
+            }
+        }
+        for c in shown {
+            let i = match self.slots.iter().position(|s| s.key == Some(c.key)) {
                 Some(i) => i,
                 None => {
-                    let i = match self.slots.iter().position(|s| s.contact.is_none()) {
+                    let i = match self.slots.iter().position(|s| s.key.is_none()) {
                         Some(i) => i,
                         None => {
                             let (sub, surface) = self.sub.create_subsurface(parent.clone(), qh);
@@ -854,50 +851,31 @@ impl CircleLayer {
                             self.slots.push(Slot {
                                 sub,
                                 surface,
-                                contact: None,
+                                key: None,
                                 at: None,
-                                lifted_us: None,
                                 shown: None,
                             });
                             self.slots.len() - 1
                         }
                     };
-                    let s = &mut self.slots[i];
-                    s.contact = Some(id);
-                    s.lifted_us = None;
+                    self.slots[i].key = Some(c.key);
                     i
                 }
             };
             let s = &mut self.slots[i];
-            let at = (x.round() as i32 - half, y.round() as i32 - half);
+            let at = (c.at.0.round() as i32 - half, c.at.1.round() as i32 - half);
             if s.at != Some(at) {
                 s.sub.set_position(at.0, at.1);
                 s.at = Some(at);
                 changed = true;
             }
-        }
-        for s in &mut self.slots {
-            if s.contact.is_none() {
-                continue;
+            if s.shown != Some(c.image) {
+                s.surface.attach(Some(&self.images[c.image]), 0, 0);
+                s.surface.damage_buffer(0, 0, circles::SIZE, circles::SIZE);
+                s.surface.commit();
+                s.shown = Some(c.image);
+                changed = true;
             }
-            let img = circles::image(s.lifted_us.map(|t| now.saturating_sub(t)));
-            if img == s.shown {
-                continue;
-            }
-            match img {
-                Some(k) => {
-                    s.surface.attach(Some(&self.images[k]), 0, 0);
-                    s.surface.damage_buffer(0, 0, circles::SIZE, circles::SIZE);
-                }
-                None => {
-                    s.surface.attach(None, 0, 0);
-                    s.contact = None;
-                    s.lifted_us = None;
-                }
-            }
-            s.surface.commit();
-            s.shown = img;
-            changed = true;
         }
         changed
     }
@@ -1203,6 +1181,9 @@ impl SeatHandler for App {
             && let Some(t) = self.touch.take()
         {
             self.touches.cancel();
+            if let Some(c) = self.circles.as_mut() {
+                c.tracker.cancel(now_us());
+            }
             self.queue_touch_flush();
             t.release();
         }
@@ -1228,6 +1209,9 @@ impl TouchHandler for App {
             return;
         }
         self.touches.down(id, position);
+        if let Some(c) = self.circles.as_mut() {
+            c.tracker.down(id, position, now_us());
+        }
         self.queue_touch_flush();
     }
 
@@ -1241,6 +1225,9 @@ impl TouchHandler for App {
         id: i32,
     ) {
         self.touches.up(id);
+        if let Some(c) = self.circles.as_mut() {
+            c.tracker.up(id, now_us());
+        }
         self.queue_touch_flush();
     }
 
@@ -1254,6 +1241,9 @@ impl TouchHandler for App {
         position: (f64, f64),
     ) {
         self.touches.motion(id, position);
+        if let Some(c) = self.circles.as_mut() {
+            c.tracker.motion(id, position, now_us());
+        }
         self.queue_touch_flush();
     }
 
@@ -1280,6 +1270,9 @@ impl TouchHandler for App {
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
         self.touches.cancel();
+        if let Some(c) = self.circles.as_mut() {
+            c.tracker.cancel(now_us());
+        }
         self.queue_touch_flush();
     }
 }

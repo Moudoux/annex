@@ -1,5 +1,13 @@
 # Next session
 
+Updated 2026-12-12 ~12:00: **circles only for taps and touch starts** (pinned at the down point, fade once the
+finger moves > 10 px; uncommitted): drags now 0-2 events per 10 s (old circles 16.5-28), rtshell 14 % (old 20 %);
+bare circle commits are the default (circle 24 ms after a tap). Next: M3 step 4 (handoff below). Before that:
+
+Updated 2026-12-12 ~10:15: **M3 step 3 built and step 4 measured, committed as `c27878a`** (not pushed): rtshell edge
+mask, touch to the PC (p50 0.3-2.5 ms touch -> injection), touch circles; but circles cost the video 5-10x more
+skips+repeats while dragging. **Next: circles only for taps and touch starts** (handoff below). Before that:
+
 Updated 2026-12-12 ~00:30: **M3 step 2 (display) done**: on plane 76, 60 fps, < 1 event/10 s, the callback mailbox
 as the default (decided by the user after it beat the adaptive scheduler on the device; "M3 step 2: display").
 Before that:
@@ -18,7 +26,65 @@ desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
 
-**Handoff 2026-12-12: M3 step 3 (touch + circles, edge mask).** State: steps 0-2 committed (`82b487b`, not
+**Handoff 2026-12-12 ~12:00: circles for taps only done (uncommitted), next M3 step 4.**
+State: `c27878a` (step 3) committed, not pushed. Uncommitted: the circle rule (`circles.rs` `Tracker`, 5 new tests;
+`display.rs` slots keyed by circle, tracker fed by the wl_touch handlers; `touch.rs` `active()` now test-only),
+bare circle commits as the default (`ANNEX_CIRCLE_COMMIT=fold` = the old folding, debug), `tap.script`,
+`drag-run.sh` `SCRIPT=`, `series.sh` (fold run now explicit), CLAUDE.md, PLAN 4.4/7, this file.
+- Next: **M3 step 4** per PLAN 7 (status screens, reconnect after annexd restart / PC sleep, `.desktop`).
+- Open, lower priority: the mailbox's latency state decides most of the video events (below: runs sitting at
+  ~40-43 ms capture->shown get 10-24 events per 10 s, runs at a steady 46-58 ms 0-4, circles or not); today's
+  no-touch baseline vs step 2's 10-min 0.02; stale first frame after Home; rtshell stalls 1-3 s about every
+  10 min (surface-rt); shown circles cost rtshell +7-9 % of a core (taps; ideas: fewer fade steps, e.g. 8 at
+  32 ms, or a shorter fade); one drag run lost KWin capture at 43 s (`s2-fold-1`: annexd went 60 -> 0.1 fps,
+  PC side; the ffplay window's state wasn't checked).
+- **Circles for taps only (done 2026-12-12, user's choice "option 2", pinned at the down point)**. Rule
+  (`circles::Tracker`, pure, fed by `wl_touch` down/motion/up/cancel so rtshell's down+up-in-one-frame edge tap
+  still gets one): a circle appears at the down point and stays there (it never follows the finger); it fades
+  (250 ms, as before) on up/cancel, or from the moment the finger is more than `MOVE_PX` = 10 px from the down
+  point; that contact then shows nothing until its up, even back near the start. Each contact on its own; a
+  reused wl id after an up is a new contact. No hold limit (a long press keeps its circle). Driven by events
+  rather than `Touches::active()` because a snapshot in the idle callback never sees a contact that lands and
+  lifts within one frame. Not checked by screenshot (unit tests + the device runs below).
+- **Measurements** (52/80, real KWin capture + ffplay testsrc2 on `Virtual-annex`, 60 s motion runs, touch from
+  10 s; events = skips + repeats per 10 s, mean of the 10-40 s windows (`analyze.py`), pre-touch = the 0 s
+  window; CPU = % of one core, mean of annex's reports in the touch window; circle = touch event -> circle shown
+  p50, median of the reports (p99 max). Every run: 60 fps, rtshell's log `video elements=1 on_plane=1`. Traces
+  `scratch/m3/display/s{2,3,4,5}-*`, annexd logs `scratch/m3/touch/s*-annexd.log`.)
+  - **Drags** (`series.sh 2`, `drag.script`: 44 s of one-finger drags; `s2-fold-1` invalid (capture stopped),
+    rerun as `s2-fold-3`):
+
+    | run | pre-touch | dragging | capture->shown p50/p99 | rtshell | circle |
+    |---|---|---|---|---|---|
+    | no circles 1 / 2 | 2 / 10 | **0.00 / 10.25** | 55.1/55.7, 40.0/57.0 | 13.3 / 11.9 | - |
+    | bare 1 / 2 | 1 / 3 | **0.25 / 0.00** | 55.8/56.6, 57.2/57.9 | 14.3 / 14.2 | 29.4 / 29.6 (30.6) |
+    | fold 2 / 3 | 1 / 3 | **0.25 / 2.00** | 55.9/57.4, 44.8/61.1 | 14.2 / 13.7 | 46.2 / 43.5 (47.7) |
+    | old circles (s1, same script) bare / fold | 12, 5 / 20, 5 | 22.5, 24.0 / 28.3, 16.5 | 48-51 | 16.8-19.7 | 30 / 46 |
+
+    (s1 recomputed with the same windows: no circles 5.5 / 1.0, rtshell 11.4 / 11.5; the earlier table's 33.0 and
+    2.0 used other windows.) **Drags now cost the video nothing measurable and rtshell 14 % (no circles 12-13 %)**:
+    a drag shows its circle for 250 ms at the start only.
+  - **Taps** (`tap.script`, new: 133 taps over 40 s, one every 300 ms, 60 ms down, each far from the last, every
+    4th wobbling 5 px; a circle is on screen nearly all the time; `series.sh 3` and `4` with `SCRIPT=tap.script`):
+
+    | run | events s3 1 / 2, s4 1 / 2 | rtshell | annex total | circle p50 (p99 max) |
+    |---|---|---|---|---|
+    | no circles | 4.0 / 3.5, 0.5 / 0.5 | 9.1-9.7 | 13.9-14.6 | - |
+    | bare | 4.0 / **24.25**, 1.0 / 1.0 | 16.5-18.7 | 15.5-17.0 | **23.3-24.1 (31.4)** |
+    | fold | 4.5 / 10.25, 0.75 / 3.0 | 15.8-17.8 | 16.1-16.8 | **37.0-39.8 (47.1)** |
+    | default (bare) `s5-default-1` | 3.0 | 17.1 | 16.0 | 24.3 (30.6) |
+
+    The two high runs are latency-state runs, not circle runs: `s3-bare-2` hopped between 43 and 59 ms
+    capture->shown with 14-17 events in each window (4 and 1 in the steady ones), `s3-fold-2` sat at 43.6 ms;
+    `s2-nocircles-2` (no circles, 40 ms) had 10.25. Without those, circles and no circles both give 0.5-4.5.
+    **Shown circles cost rtshell +7-9 % of a core** (it composites the primary every frame while one shows) and
+    annex ~+2 %.
+  - **Commit mode: bare is now the default.** Folding didn't measure better for the video (pooled: bare 0.25 /
+    0 drags, 4.0 / 24.25 / 1.0 / 1.0 taps; fold 0.25 / 2.0, 4.5 / 10.25 / 0.75 / 3.0; the difference is
+    `s3-bare-2`'s state hopping) and shows the circle ~15 ms later (taps 24 vs 39 ms, drags 29.5 vs 45 ms). Taps
+    show circles sooner than drag starts (24 vs 29.5 ms; a few in the next vblank, 4-8 of ~200), not looked into.
+
+**Handoff 2026-12-12: M3 step 3 (touch + circles, edge mask)** (done, see the block above and the "done" bullets). State: steps 0-2 committed (`82b487b`, not
 pushed, tree clean). The Surface app decodes and shows the stream with the callback mailbox (numbers under
 "M3 step 2: display"). Step 3 per PLAN 7.3 and 4.5.2:
 - **Edge mask first, in a surface-rt session** (`~/Desktop/surface-rt/shell`, tracker DESKTOP-SHELL.md; not
@@ -94,7 +160,8 @@ pushed, tree clean). The Surface app decodes and shows the stream with the callb
     "skips" with rtshell at 120/120 video commits). Now every bare commit carries the current frame (`carried`);
     a frame counts as shown at its first presentation, as a skip only when its last carrier is discarded.
   - Default now: circle changes ride on the next video commit (fallback bare commit after 20 ms, or at once when no
-    video for 40 ms); `ANNEX_CIRCLE_COMMIT=bare` (debug) commits at once. The data don't clearly favour either.
+    video for 40 ms); `ANNEX_CIRCLE_COMMIT=bare` (debug) commits at once. The data don't clearly favour either. (Superseded
+    2026-12-12 ~12:00: circles only for taps, bare commits the default; "Circles for taps only" above.)
 - **annex side** (`crates/annex/src/display.rs`): wl_seat + wl_touch through sctk (seat works without the
   xkbcommon feature; no keyboard needed), collect a `wl_touch.frame` into `Vec<Contact>` normalised to the
   1366x768 surface, send `Message::Touch { t_us, contacts }` on the control channel from `net/` (as

@@ -1,7 +1,13 @@
-//! Touch circles (M3 step 3, PLAN 4.4): a soft translucent disc under each finger, like
-//! Windows 8, that fades and shrinks out over [`FADE_US`] after the lift. Drawing and timing
-//! only; `display.rs` puts them on screen as small ARGB SHM subsurfaces above the video, which
-//! rtshell composites on the primary plane over the video underlay.
+//! Touch circles (M3 step 3, PLAN 4.4): a soft translucent disc where a finger lands, like
+//! Windows 8, that fades and shrinks out over [`FADE_US`]. Drawing, timing and the rule
+//! ([`Tracker`]) only; `display.rs` puts them on screen as small ARGB SHM subsurfaces above
+//! the video, which rtshell composites on the primary plane over the video underlay.
+//!
+//! Circles are for taps and touch starts only: a circle appears at the down point and stays
+//! there (pinned, it never follows the finger); it fades on the lift, or as soon as the finger
+//! has moved more than [`MOVE_PX`] from the down point, and that contact shows nothing after.
+//! Measured why: circles following a dragging finger cost the video 5-10x more skips+repeats
+//! (next-session "Step 4 measurements").
 //!
 //! All [`FRAMES`] images (steady + fade steps) are drawn once at start into one buffer and
 //! shared by every circle, so nothing is drawn while touching.
@@ -24,12 +30,104 @@ const RING_GREY: f32 = 0.30;
 /// Radius at the end of the fade, as a fraction of `RADIUS`.
 const END_SCALE: f32 = 0.6;
 
+/// A contact that moves this far from its down point (surface px) loses its circle.
+pub const MOVE_PX: f64 = 10.0;
+
+/// One circle to show. `key` is the same from the down until the circle has faded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Circle {
+    pub key: u64,
+    /// Centre (surface px): the down point.
+    pub at: (f64, f64),
+    pub image: usize,
+}
+
+#[derive(Debug)]
+struct Track {
+    key: u64,
+    /// The wl_touch id while the finger is down.
+    wl: Option<i32>,
+    down: (f64, f64),
+    fade_since: Option<u64>,
+}
+
+/// The circle rule, fed with `wl_touch` events (so a down and up within one `wl_touch.frame`,
+/// rtshell's replayed edge tap, still gets its circle). Times in us, positions in surface px.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    next: u64,
+    tracks: Vec<Track>,
+}
+
+impl Tracker {
+    fn live(&mut self, wl: i32) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.wl == Some(wl))
+    }
+
+    pub fn down(&mut self, wl: i32, pos: (f64, f64), now: u64) {
+        self.up(wl, now); // a lost up
+        self.tracks.push(Track {
+            key: self.next,
+            wl: Some(wl),
+            down: pos,
+            fade_since: None,
+        });
+        self.next += 1;
+    }
+
+    pub fn motion(&mut self, wl: i32, (x, y): (f64, f64), now: u64) {
+        if let Some(t) = self.live(wl)
+            && t.fade_since.is_none()
+            && (x - t.down.0).hypot(y - t.down.1) > MOVE_PX
+        {
+            t.fade_since = Some(now);
+        }
+    }
+
+    pub fn up(&mut self, wl: i32, now: u64) {
+        if let Some(t) = self.live(wl) {
+            t.wl = None;
+            t.fade_since.get_or_insert(now);
+        }
+    }
+
+    /// The compositor took every touch away.
+    pub fn cancel(&mut self, now: u64) {
+        for t in &mut self.tracks {
+            if t.wl.take().is_some() {
+                t.fade_since.get_or_insert(now);
+            }
+        }
+    }
+
+    /// The circles to show now; faded ones are forgotten (a contact still down whose circle has
+    /// faded is forgotten too: its later events find nothing, so it shows nothing).
+    pub fn circles(&mut self, now: u64) -> Vec<Circle> {
+        self.tracks
+            .retain(|t| image(t.fade_since.map(|f| now.saturating_sub(f))).is_some());
+        self.tracks
+            .iter()
+            .map(|t| Circle {
+                key: t.key,
+                at: t.down,
+                image: image(t.fade_since.map(|f| now.saturating_sub(f))).expect("retained"),
+            })
+            .collect()
+    }
+
+    /// A fade is running (the images must be stepped).
+    pub fn fading(&self) -> bool {
+        self.tracks.iter().any(|t| t.fade_since.is_some())
+    }
+}
+
 /// Bytes of one image (ARGB8888, stride `SIZE * 4`).
 pub const IMAGE_BYTES: usize = (SIZE * SIZE * 4) as usize;
 
-/// The image to show `since_lift_us` after the lift (`None`: down), or `None` once faded.
-pub fn image(since_lift_us: Option<u64>) -> Option<usize> {
-    let Some(t) = since_lift_us else {
+/// The image to show `since_fade_us` after the fade started (`None`: steady), or `None` once
+/// faded.
+pub fn image(since_fade_us: Option<u64>) -> Option<usize> {
+    let Some(t) = since_fade_us else {
         return Some(0);
     };
     if t >= FADE_US {
@@ -97,6 +195,121 @@ mod tests {
         assert_eq!(image(Some(FADE_US / 2)), Some(8));
         assert_eq!(image(Some(FADE_US - 1)), Some(FRAMES - 1));
         assert_eq!(image(Some(FADE_US)), None);
+    }
+
+    fn shown(t: &mut Tracker, now: u64) -> Vec<(u64, (f64, f64), usize)> {
+        t.circles(now)
+            .into_iter()
+            .map(|c| (c.key, c.at, c.image))
+            .collect()
+    }
+
+    #[test]
+    fn tap_shows_a_pinned_circle_that_fades_after_the_lift() {
+        let mut t = Tracker::default();
+        assert!(shown(&mut t, 0).is_empty());
+        t.down(5, (100.0, 200.0), 1_000);
+        assert_eq!(shown(&mut t, 1_000), vec![(0, (100.0, 200.0), 0)]);
+        // A wobble within MOVE_PX: the circle stays where the finger landed.
+        t.motion(5, (106.0, 207.9), 20_000);
+        assert_eq!(shown(&mut t, 20_000), vec![(0, (100.0, 200.0), 0)]);
+        assert!(!t.fading());
+        t.up(5, 100_000);
+        assert!(t.fading());
+        assert_eq!(shown(&mut t, 100_000), vec![(0, (100.0, 200.0), 1)]);
+        assert_eq!(
+            shown(&mut t, 100_000 + FADE_US / 2),
+            vec![(0, (100.0, 200.0), 8)]
+        );
+        assert!(shown(&mut t, 100_000 + FADE_US).is_empty());
+        assert!(!t.fading());
+    }
+
+    #[test]
+    fn moving_beyond_the_threshold_fades_for_good() {
+        let mut t = Tracker::default();
+        t.down(1, (100.0, 100.0), 0);
+        t.motion(1, (108.0, 106.0), 10_000); // exactly 10 px: still a tap
+        assert_eq!(shown(&mut t, 10_000), vec![(0, (100.0, 100.0), 0)]);
+        t.motion(1, (108.0, 106.1), 30_000);
+        // Fades from that moment, at the down point.
+        assert_eq!(shown(&mut t, 30_000), vec![(0, (100.0, 100.0), 1)]);
+        // Back near the start: no new circle, the fade goes on.
+        t.motion(1, (100.0, 100.0), 40_000);
+        assert_eq!(
+            shown(&mut t, 30_000 + FADE_US / 2),
+            vec![(0, (100.0, 100.0), 8)]
+        );
+        assert!(shown(&mut t, 30_000 + FADE_US).is_empty());
+        // Still dragging, then lifted: nothing.
+        t.motion(1, (500.0, 300.0), 400_000);
+        t.motion(1, (100.0, 100.0), 410_000);
+        assert!(shown(&mut t, 410_000).is_empty());
+        t.up(1, 500_000);
+        assert!(shown(&mut t, 500_000).is_empty());
+        assert!(!t.fading());
+        // The same wl id again: a new contact with its own circle.
+        t.down(1, (300.0, 300.0), 600_000);
+        assert_eq!(shown(&mut t, 600_000), vec![(1, (300.0, 300.0), 0)]);
+    }
+
+    #[test]
+    fn up_during_a_fade_changes_nothing() {
+        let mut t = Tracker::default();
+        t.down(1, (0.0, 0.0), 0);
+        t.motion(1, (20.0, 0.0), 10_000);
+        t.up(1, 50_000);
+        assert_eq!(
+            shown(&mut t, 10_000 + FADE_US / 2),
+            vec![(0, (0.0, 0.0), 8)]
+        );
+        assert!(shown(&mut t, 10_000 + FADE_US).is_empty());
+    }
+
+    #[test]
+    fn contacts_are_independent() {
+        let mut t = Tracker::default();
+        t.down(1, (100.0, 100.0), 0);
+        t.down(2, (500.0, 500.0), 0);
+        t.motion(1, (300.0, 100.0), 10_000); // finger 1 drags
+        t.motion(2, (503.0, 504.0), 10_000); // finger 2 holds
+        assert_eq!(
+            shown(&mut t, 10_000),
+            vec![(0, (100.0, 100.0), 1), (1, (500.0, 500.0), 0)]
+        );
+        // Finger 1's circle gone; finger 2 still steady, then lifted.
+        assert_eq!(
+            shown(&mut t, 10_000 + FADE_US),
+            vec![(1, (500.0, 500.0), 0)]
+        );
+        t.up(2, 400_000);
+        assert_eq!(shown(&mut t, 400_000), vec![(1, (500.0, 500.0), 1)]);
+    }
+
+    #[test]
+    fn down_and_up_in_one_frame_and_cancel() {
+        let mut t = Tracker::default();
+        // rtshell's replayed edge tap: both events before the circles are looked at.
+        t.down(3, (683.0, 764.0), 0);
+        t.up(3, 0);
+        assert_eq!(shown(&mut t, 0), vec![(0, (683.0, 764.0), 1)]);
+        t.down(4, (10.0, 10.0), 0);
+        t.down(4, (20.0, 20.0), 5_000); // a lost up: the old one fades, a new one shows
+        assert_eq!(
+            shown(&mut t, 5_000),
+            vec![
+                (0, (683.0, 764.0), 1),
+                (1, (10.0, 10.0), 1),
+                (2, (20.0, 20.0), 0)
+            ]
+        );
+        t.cancel(6_000);
+        assert!(shown(&mut t, 6_000).iter().all(|c| c.2 == 1));
+        assert!(shown(&mut t, 6_000 + FADE_US).is_empty());
+        // Events for contacts it doesn't know are ignored.
+        t.motion(9, (0.0, 0.0), 0);
+        t.up(9, 0);
+        assert!(shown(&mut t, 7_000 + FADE_US).is_empty());
     }
 
     #[test]
