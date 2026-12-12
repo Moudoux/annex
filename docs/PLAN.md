@@ -272,20 +272,26 @@ PC (annexd)                                          Surface (annex)
      no GStreamer, full control. **Decided 2026-12-11: (b)** (`scratch/m0/vdec` is bit-exact at
      ~0.9 ms/frame; GStreamer's element allocates MMAP buffers). Preferred if (a) proves tegra_vde works and the slice
      parameters stay simple (one slice, no B-frames, CAVLC only: tegra_vde has no CABAC).
-- Presentation (**decided 2026-12-12: the mailbox**, after measuring; it replaced the adaptive playout
-  delay decided 2026-12-11): a new decoded frame replaces any frame not committed yet; it is committed at
-  once if no frame callback is pending, else on the callback. rtshell shows a commit that arrives while
-  it has a flip pending one vblank later, and its frame callback comes right after its render, so this
-  is an elastic two-frame FIFO following rtshell's own render cadence: commit->shown two vblanks
-  (31.9 ms), latency rises a vblank when a frame is late (a repeat, no skip). Measured on 52/80, 10 min:
-  0.02 skips/repeats per 10 s on full-screen motion (p50 52.9 ms capture->shown), 0.12 on the clip
-  (43.6 ms); unaffected by Control Center; back on the plane after Home. The adaptive delay (built as
-  `pacing.rs`, `--scheduler`) did worse on the device (0.14 events, 58.3 ms), and a timer-driven FIFO
-  committing just after each vblank (`fifo.rs`, `--fifo`; a vblank less latency when it works) got stuck
-  a vblank late after Control Center: it has to guess rtshell's state. Both stay as debug options;
-  `annex --replay TRACE` simulates them on recorded traces (`--trace`). A buffer the display holds is
-  never decoded into: a capture buffer goes back to V4L2 use only after `wl_buffer.release` (11 capture
-  buffers). Lower latency would need rtshell to render late in the vblank interval (surface-rt).
+- Presentation (**changed 2026-12-12 evening: an elastic FIFO with a come-down rule**, `elastic.rs`;
+  10 s window, 1.5x margin kept as the default by the user over the lower-latency 5 s / 1x, next-session
+  "Display events: the elastic FIFO"): decoded
+  frames queue and one is committed per frame callback (at once if no callback is pending), so annex follows
+  rtshell's own render cadence (its animations, Home and stalls can't knock it out of step; commit->shown two
+  vblanks: rtshell shows a commit that arrives while it has a flip pending one vblank later). A late frame is
+  shown a vblank late (one repeat) and latency rises a vblank; it comes back down by dropping one frame once
+  every frame shown over the last 10 s could have made the vblank before with 1.5x the jitter margin to spare
+  (margin: p90-p5 of arrival over 10 s, 2-12 ms). At most 3 queued; after a stall only the newest is kept.
+  Why: the mailbox before it (a new frame replaces one not committed yet; decided 2026-12-12 morning after it
+  beat the adaptive playout delay, 0.02/0.12 events per 10 s in M3) gives skip+repeat pairs at its edge when
+  arrival jitter is wide: on 2026-12-12's channel (network p99 ~35 ms vs ~10 in M3) 7.08 per 10 s on the clip,
+  where the elastic FIFO measured 0.25 (motion 0.64), at p50 64-66 ms instead of 44 (on M3's traces both sit at
+  43-53 ms). `--mailbox` keeps it. The adaptive delay (`pacing.rs`, `--scheduler`, 0.14 events, 58.3 ms in M3)
+  and a timer-driven FIFO (`fifo.rs`, `--fifo`: got stuck a vblank late after Control Center, it has to guess
+  rtshell's state) stay as debug options; `annex --replay TRACE` simulates those two on recorded traces
+  (`--trace`), `scratch/m4/sim/sim3.py` the callback-driven ones with rtshell's measured commit handling. A
+  buffer the display holds is never decoded into: a capture buffer goes back to V4L2 use only after
+  `wl_buffer.release` (11 capture buffers). Lower latency would need a quieter Wi-Fi channel, or rtshell to
+  render late in the vblank interval (surface-rt).
 - 1366 isn't a multiple of 16: the stream is coded at 1376x768 with SPS cropping to 1366;
   the Wayland buffer uses a viewport or the crop (checked in milestone 0).
 - Touch: `wl_touch` down/motion/up/frame/cancel -> normalised positions -> control channel.
@@ -491,6 +497,8 @@ Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the u
    save needs nothing (already off by the connection setting, 4.4; decided 2026-12-12).
    **Built 2026-12-12** (next-session "M4 step 3"): launch -> first frame ~0.61 s, annexd restart -> video
    ~0.5 s; 10-minute Wi-Fi run: 0 frames lost, the NACK give-up never reached, so no loss tuning.
+   Found in that run: the display misses invariant 1 on that day's channel with no loss (mailbox edge pairs);
+   **fixed 2026-12-12** with the elastic FIFO as the default presentation (4.4).
 4. PKGBUILDs (annexd + unit: arch-config; annex + `.desktop`: `[surface]`), after the font's full OFL
    text is added; source `git+file://` until a GitHub repo is decided.
 

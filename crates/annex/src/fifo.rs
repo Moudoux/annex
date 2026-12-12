@@ -1,4 +1,4 @@
-//! The default presentation (decided 2026-12-11, next-session "M3 step 2"): a short FIFO, one
+//! A debug presentation (`--fifo`; briefly planned as the default on 2026-12-11): a short FIFO, one
 //! frame per vblank, committed by a timer just after the previous vblank.
 //!
 //! Measured on 52/80: rtshell with a one-deep mailbox already behaves like this (a commit on

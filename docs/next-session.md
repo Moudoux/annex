@@ -1,5 +1,20 @@
 # Next session
 
+Updated 2026-12-12 ~18:05: **the elastic FIFO is committed as the default, with 10 s / 1.5x (decided by the
+user over d5/a1)**. Next: M4 step 4 (PKGBUILDs). Before that:
+
+Updated 2026-12-12 ~17:55: **display events fixed, uncommitted: the elastic FIFO with a come-down rule is the
+default presentation** (`crates/annex/src/elastic.rs`; `--mailbox` keeps the old one; block "Display events: the
+elastic FIFO" under "Start here"). Device, today's Wi-Fi (ch 104): clip 10 min **0.25** skips+repeats per 10 s
+(mailbox right after: 7.08), motion 10 min 0.64, both under the gate; but capture->shown p50 64-66 ms (mailbox
+44), over the 55-60 ms the user accepted: **user's call** between this default (d10/a1.5) and the lower-latency
+setting d5/a1 (0.91 per 10 s at 53.5 ms on the device). Then PLAN 4.4 and M4 step 4. Before that:
+
+Updated 2026-12-12 ~17:15: **M4 step 3 committed as `79ea1fd`. Display investigation: cause found, simulator
+built and validated, fix not designed yet** (block "Display events: investigation" under "Start here").
+Nothing uncommitted in code; this file has the findings. Next: design the presentation policy's "come back
+down" rule in the simulator, then build it in `display.rs` and measure on the device. Before that:
+
 Updated 2026-12-12 ~16:40: **M4 step 2 committed as `2535c74`; step 3 (loss and reconnect tuning) built and
 measured, uncommitted** (block "M4 step 3" under "Start here"): launch -> first frame ~0.61 s (was 0.6-1.4 s),
 annexd restart -> video 0.49-0.53 s (was 1.46 s), clean quit on SIGTERM; 10-minute Wi-Fi run: 0 frames lost,
@@ -56,6 +71,104 @@ with a broadcast beacon, touch from `annex-view` injected through the portal + l
 desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
+
+**Display events: the elastic FIFO (2026-12-12 ~17:55; built, measured; committed ~18:05 with 10 s / 1.5x).** Fixes invariant 1 on
+today's network; costs latency (open decision below).
+- **Policy** (`elastic.rs`, pure logic, 6 tests; `display.rs` takes frames from it on each frame callback, or at
+  once with no callback pending, as the mailbox did): a FIFO of decoded frames, one commit per callback. A late
+  frame is shown a vblank late (one repeat) and the frames behind it queue (the level goes up a vblank, no skip).
+  At most 3 queued (one more drops the oldest); after a stall (oldest waited > 100 ms: Home, rtshell stalls) only
+  the newest is kept. **Come-down rule**: each shown frame's slack = presented - refresh - 2 ms (rtshell's render
+  deadline) - handed-in time = how early it was for the vblank before the one it got. Once every frame shown in
+  the last 10 s (and 10 s since the last level change) had slack >= 1.5 x the jitter margin, the next frame due
+  for commit is dropped (one skip): the one after it takes its vblank, a vblank earlier. Jitter margin = p90 - p5
+  of arrival (decoded - PC capture) over 10 s, 2-12 ms. Debug: `ANNEX_ELASTIC=W,S` (window s, margin scale);
+  `--mailbox`; the 5-s stats have an `elastic:` line (margin, downs, overflow, stale).
+- **Simulator** (`scratch/m4/sim/sim3.py TRACE policy...`, policies `BASE/dW/M`: e.g. `fifo/d10/a1.5`;
+  sweeps in `sweep{1,2,3}-*.txt`). Skips+repeats per 10 s, capture->shown p50:
+
+  | trace | mailbox | **fifo/d10/a1.5 (default)** | fifo/d5/a1 | FIFO, no come-down |
+  |---|---|---|---|---|
+  | m4-clip-5min (today) | 3.91, 51.5 | 0.41, 61.9 | 0.54, 59.6 | 0.31, 63.8 |
+  | m4-elastic-clip-10min (today, device run below) | 1.18, 49.4 | **0.24, 65.5** (device 0.25, 65.5) | 0.56, 51.9 | |
+  | m4-mailbox-clip-10min-b (today) | 3.21, 58.1 (device 7.08, 44.0) | 0.42, 60.4 | 0.76, 59.5 | |
+  | mailbox-clip-10min (M3) | 0.03, 46.2 | 0.15, 44.5 | 0.49, 31.0 | 0.00, 62.9 |
+  | base-clip-10min (M3) | 0.08, 44.2 | 0.12, 42.8 | 0.39, 41.4 | 0.00, 59.2 |
+  | base-motion-10min (M3) | 0.00, 53.0 | 0.02, 52.6 | 0.24, 37.6 | 0.00, 53.0 |
+
+  Robust to the render-deadline guess: with rtshell needing 3 or 4 ms instead of 2, results change by <= 0.03
+  per 10 s. The simulator matches the elastic FIFO on the device (0.24 vs 0.25, p50 65.5 both); for the mailbox
+  it reproduces the mechanism but not which of its two levels it settles on (device 44 ms, sim 58: the mailbox
+  is chaotic between levels). Medians move in whole vblanks (the policy sits on a level).
+- **Device** (Surface on 5520 MHz / ch 104, 40 MHz; logs and traces `scratch/m3/display/m4-*`):
+
+  | run | events per 10 s (skips/repeats) | capture->shown p50 / p99 | notes |
+  |---|---|---|---|
+  | elastic, clip, 600 s | **0.25** (8/7) | 65.5 / 86.5 | 8 downs; gaps > 50 ms 5 |
+  | mailbox, clip, 600 s, right after | 7.08 (211/210) | 44.0 / 60.6 | gaps > 50 ms 18 |
+  | elastic `ANNEX_ELASTIC=5,1`, clip | 0.91 (22/20) | 53.5 / 71.5 | 468 s: the PC went to sleep |
+  | elastic, KWin motion, 600 s | **0.64** (13/25) | 64.0 / 92.2 | 24 loss bursts, 273 datagrams, all recovered; annex 19.6 %, rtshell 11.4 % of a core |
+  | elastic, clip + ui.script | Control Center x3: 0 | | Home x3: as M3's mailbox (147 skips + ~120 repeats per 5 s: hidden ~2 s per cycle); back on plane 76 each time; after Home a vblank higher (64 -> 82 ms) until the next come-down ~10 s later |
+
+  First 60-s run: 0.18 per 10 s; the trace shows why it stays up: median slack 31 ms, but slack < 10 ms (the
+  rule's 1.5 x margin) ~4 times per 10 s, and frames that would be late a level lower (slack < 0) 0.65 times per
+  10 s (~1.3 events per 10 s if it went down): the network tail (p99 ~35 ms) sets the level.
+- **Decided by the user (~18:05): keep 10 s / 1.5x** (fewest events). Was: the default meets the gate everywhere measured (0.02-0.64 per 10 s) but sits at
+  64-66 ms median on today's Wi-Fi (M3's quieter traces: 43-53 ms, as the mailbox). `d5/a1` is ~10-15 ms lower
+  (53.5 on the device today) at 2-4x the events (0.91 on the device, at the gate). Latency on this channel is set
+  by the Wi-Fi tail; pinning a quieter channel would lower it under either setting.
+- **ui.sh**: since touch reaches the PC (M3 step 3), rtshell's scripted gestures in `ui.script` are injected on
+  `Virtual-annex`: on KWin capture they moved the ffplay window away and the stream froze (first try, run
+  `m4-elastic-ui`, invalid). `UI_MODE=clip scratch/m3/display/ui.sh NAME` with `just daemon-clip` (annexd drops
+  touch with no virtual output).
+- Not done: a mailbox KWin motion run today for comparison (M3: 0.02); `annex --replay` doesn't know the
+  callback-driven policies (use sim3.py).
+
+**Display events: investigation (2026-12-12 ~17:15; findings, no code change).** Invariant 1 (< 1 skip/repeat per
+10 s) fails on today's network: clip runs 0.0-10 events per 10 s after the warm-up (10-min run 2.94), with 0
+frames lost. Trace of a new 5-min clip run: `scratch/m3/display/m4-clip-5min.{csv,log}` (summary 4.86 per 10 s,
+p50 51.2 ms). Scripts (Python, run with `python3 -I`): `scratch/m4/sim/`.
+- **Mechanism.** Events are skip+repeat pairs (90/88 in the 10-min run): a frame decoded just after its
+  callback/render slot is shown a vblank late (repeat); the next frame arrives in time, two frames meet in the
+  mailbox and the older is replaced (skip), which puts the phase straight back on the edge. Each jittery stretch
+  near the edge gives a series of pairs.
+- **Why now and not in M3: arrival jitter.** capture->ready (network) p99 **34.7 ms** now vs 9.9 ms in M3 (p50
+  4.2 vs 3.4-3.6); capture->decoded p90-p10 7.9 vs 4.1-4.6 ms (`jitter.py`). Decode unchanged (p50 8.5 ms). The
+  AP is now on 100-112 (moved by its nightly optimisation; the Surface links at 40 MHz). In the M3 traces the
+  mailbox gave 0.03-0.08 events per 10 s at every latency level (40-57 ms) (`phase.py`).
+- **Phase drift.** The arrival phase against rtshell's callbacks drifts by minutes: 0.75 ms/min in M3's traces,
+  2.75 ms/min today (`drift.py`, `phase.py`). The Surface's CLOCK_MONOTONIC is being slewed (vblank times
+  against a linear fit wander 0 -> -8.8 -> 0 ms over 5 min while vblank intervals stay 16.667 ms +-0.1), so part
+  of the drift is time sync, not crystals. A run can sit near the edge for minutes: why runs differ so much.
+- **rtshell's commit handling, measured** (`rtshell.py`, matches **17816 of 17886** frames to the exact vblank):
+  a commit with no page flip pending is rendered at once and shown at the next vblank (353 frames, commits up to
+  14.7 ms into the interval: the elasticity after a repeat); with a flip pending it is rendered ~1.38 ms after
+  that flip's vblank (callback then; p99 6.5 ms) and shown at the vblank after.
+- **Simulator** (`sim2.py TRACE.csv mailbox adaptive fifoM`): replays all decoded frames at their recorded decode
+  times against the trace's vblanks, rtshell as above. Mailbox on m4-clip-5min: **3.91 per 10 s, p50 51.5, p99
+  61.5** (measured 4.86, 51.2, 61.7: ~80 % of the events, latency exact). On M3 traces 0.00-0.08 (as measured).
+- **Candidates simulated** (FIFO: commit the oldest frame on each callback; skip only when the next frame arrived
+  >= M before the callback, or 3 are queued):
+
+  | trace | mailbox | fixed M = 6 ms | fixed 8 ms | adaptive M (p90-p5 of capture->decoded over 10 s, 2-12 ms) |
+  |---|---|---|---|---|
+  | m4-clip-5min (today) | 3.91, p50 51.5 | 0.98, 57.3 | 0.44, 60.6 | **0.37, p50 61.8, p99 70.4** (M p50 8.0) |
+  | mailbox-clip-10min (M3) | 0.03, 46.2 | 0.02, 49.2 | 0.00, 62.9 | 0.03, 49.2 (M 4.6) |
+  | base-clip-10min (M3) | 0.08, 44.2 | 0.00, 59.2 | 0.00, 59.2 | 0.00, **59.2** (M 4.1) |
+  | base-motion-10min (M3) | 0.00, 53.0 | same | same | same |
+
+  The adaptive margin meets the gate on today's network at +10 ms median (within the 55-60 ms the user accepted
+  for now; PLAN 2's < 50 ms target is already not met). **Open problem**: once a late frame raises the level, the
+  FIFO only comes back down when two frames wait at a callback; when frames arrive just *after* the callback
+  (the "commit at once" phase, M3's base-clip at 40-45 ms) that never happens, so it stays a vblank higher for no
+  benefit (+15 ms there). Next: a "come back down" rule, e.g. drop one frame after W s in which every frame could
+  have been shown a vblank earlier with margin M (covering both the queued and the commit-at-once phase); check
+  it on all four traces (events and latency), then build it as the default policy in `display.rs` (the mailbox
+  stays as an option), and measure on the device (10-min clip runs, a KWin motion run, Control Center / Home).
+  Rejected so far: a fixed margin (too costly when the network is quiet).
+- Measurement notes: annex's `capture->shown` depends on the clock offset from pongs (which also moves with the
+  slewing); the simulator uses the trace's own `capture_us`. The user was asked to consider pinning the 5 GHz
+  channel (nightly optimisation off); not answered yet.
 
 **M4 step 3 (2026-12-12 ~16:40; done, uncommitted).** PLAN 7 M4.3. Wi-Fi power save: nothing to do (off for
 good through the "Annex" connection, PLAN 4.4, decided by the user).

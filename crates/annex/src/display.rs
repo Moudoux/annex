@@ -8,12 +8,14 @@
 //!   1366x768 (the stride covers the 1376 coded width, so no viewport is needed).
 //! - A buffer goes back to the decoder ([`Shared::release`]) only after `wl_buffer.release`,
 //!   or when a frame is dropped before it was committed.
-//! - Presentation (decided 2026-12-11, next-session "M3 step 2"): the mailbox. A new frame
-//!   replaces any frame not committed yet; it is committed at once if no frame callback is
-//!   pending, else on the callback. With rtshell's pipeline (a commit on a pending flip waits
-//!   for the next render) that is an elastic two-frame FIFO that follows rtshell's own render
-//!   cadence, so its animations, Home and stalls can't knock it out of step: commit->shown is
-//!   two vblanks. Debug: `--fifo` ([`crate::fifo`]) / `--scheduler` ([`crate::pacing`]): a
+//! - Presentation (decided 2026-12-12, next-session "Display events"): [`crate::elastic`], a
+//!   FIFO taken one frame per frame callback (at once if no callback is pending) with a rule to
+//!   come back down a vblank. Committing on the callback follows rtshell's own render cadence,
+//!   so its animations, Home and stalls can't knock it out of step. `--mailbox` (the default
+//!   from 2026-12-11 to 2026-12-12): a new frame replaces any frame not committed yet; with
+//!   rtshell's pipeline (a commit on a pending flip waits for the next render) commit->shown is
+//!   two vblanks; with wide arrival jitter it gives skip+repeat pairs at its edge.
+//!   Debug: `--fifo` ([`crate::fifo`]) / `--scheduler` ([`crate::pacing`]): a
 //!   policy picks the frame for each vblank and a timer commits it (one vblank less latency
 //!   when it works, but it guesses rtshell's state: under Control Center it got stuck a
 //!   vblank late). Every frame's fate (shown at which vblank, replaced/dropped, discarded)
@@ -102,6 +104,7 @@ use crate::circles;
 use crate::clock::now_us;
 use crate::decode::Layout;
 use crate::decode::worker::DisplayTx;
+use crate::elastic::{self, Elastic};
 use crate::pacing::{FrameIn, Present};
 use crate::status::Screen;
 use crate::status::font::Canvas;
@@ -294,8 +297,10 @@ struct App {
     buffers: Vec<wl_buffer::WlBuffer>,
     /// The dmabufs behind `buffers`, kept for their lifetime.
     _planes: Vec<[OwnedFd; 3]>,
-    /// `None`: the mailbox (default).
+    /// A timer-driven policy (debug); `None`: frames are committed on frame callbacks, from
+    /// `elastic` (default) or else `mailbox` (`--mailbox`).
     policy: Option<Box<dyn Present>>,
+    elastic: Option<Elastic<Frame>>,
     mailbox: Option<Frame>,
     frame_pending: bool,
     /// Frames the scheduler holds, by capture buffer.
@@ -333,6 +338,7 @@ impl Display {
         shared: Arc<Shared>,
         trace: Option<&Path>,
         policy: Option<Box<dyn Present>>,
+        mailbox: bool,
         circles: bool,
     ) -> Result<(Self, DisplayTx)> {
         let conn = Connection::connect_to_env()
@@ -430,6 +436,8 @@ impl Display {
             size: (0, 0),
             buffers: Vec::new(),
             _planes: Vec::new(),
+            elastic: (policy.is_none() && !mailbox)
+                .then(|| Elastic::new(elastic::Config::from_env())),
             policy,
             mailbox: None,
             frame_pending: false,
@@ -484,6 +492,8 @@ impl Display {
                 self.app.expire_feedback();
                 if let Some(p) = self.app.policy.as_mut() {
                     self.app.stats.policy = p.report();
+                } else if let Some(e) = self.app.elastic.as_mut() {
+                    self.app.stats.policy = e.report();
                 }
                 let refresh_ns = self.app.stats.refresh_ns;
                 let s = std::mem::replace(
@@ -513,11 +523,24 @@ impl App {
             .skipped(f.session, now_us());
     }
 
+    /// A frame that won't be shown: counted as a skip, its buffer back to the decoder.
+    fn skip(&mut self, f: &Frame, outcome: &str) {
+        self.stats.replaced += 1;
+        self.summary_skip(f);
+        self.shared.release(f.buffer);
+        self.trace(f, None, None, None, outcome);
+    }
+
     fn message(&mut self, m: ToDisplay) {
         match m {
             ToDisplay::Buffers { layout, planes } => self.create_buffers(layout, planes),
             ToDisplay::Status(screen) => self.show_status(screen),
-            ToDisplay::Video(session) => self.accept = Some(session),
+            ToDisplay::Video(session) => {
+                self.accept = Some(session);
+                if let Some(e) = self.elastic.as_mut() {
+                    e.restart();
+                }
+            }
             ToDisplay::Frame(f) if self.accept != Some(f.session) => {
                 // Another session's (or one ended): never shown.
                 self.shared.release(f.buffer);
@@ -534,14 +557,15 @@ impl App {
                     self.schedule();
                     return;
                 }
-                if let Some(old) = self.mailbox.replace(f) {
-                    self.stats.replaced += 1;
-                    self.summary_skip(&old);
-                    self.shared.release(old.buffer);
-                    self.trace(&old, None, None, None, "replaced");
+                if let Some(e) = self.elastic.as_mut() {
+                    if let Some(old) = e.push(f, f.decoded_us, f.capture_pc_us) {
+                        self.skip(&old, "dropped");
+                    }
+                } else if let Some(old) = self.mailbox.replace(f) {
+                    self.skip(&old, "replaced");
                 }
                 if !self.frame_pending {
-                    self.commit_mailbox();
+                    self.commit_next();
                 }
             }
         }
@@ -666,12 +690,22 @@ impl App {
             .retain(|_, c| now.saturating_sub(c.committed_us) < 1_000_000);
     }
 
-    /// Commit the mailbox's frame, if any and if the window can take it.
-    fn commit_mailbox(&mut self) {
+    /// Commit the next frame (from the FIFO or the mailbox), if any and if the window can take
+    /// it.
+    fn commit_next(&mut self) {
         if !self.configured || self.buffers.is_empty() {
             return;
         }
-        let Some(f) = self.mailbox.take() else {
+        let next = if let Some(e) = self.elastic.as_mut() {
+            let t = e.take(now_us());
+            for f in &t.dropped {
+                self.skip(f, "dropped");
+            }
+            t.commit
+        } else {
+            self.mailbox.take()
+        };
+        let Some(f) = next else {
             return;
         };
         let surface = self.window.wl_surface().clone();
@@ -718,7 +752,12 @@ impl App {
                 let session = self.shown_frame.map_or(0, |(s, _)| s);
                 self.lost_at = Some((now_us(), session));
             }
-            if let Some(f) = self.mailbox.take() {
+            let queued: Vec<Frame> = self
+                .elastic
+                .as_mut()
+                .map(|e| e.drain().collect())
+                .unwrap_or_default();
+            for f in queued.into_iter().chain(self.mailbox.take()) {
                 self.shared.release(f.buffer);
                 self.trace(&f, None, None, None, "replaced");
             }
@@ -1257,6 +1296,9 @@ impl PresentationTimeHandler for App {
             s.slipped += 1;
         }
         self.last_shown = Some((seq, c.frame.capture_pc_us));
+        if let Some(e) = self.elastic.as_mut() {
+            e.presented(c.frame.decoded_us, t, u64::from(refresh) / 1000);
+        }
         if let Some(p) = self.policy.as_mut() {
             p.vblank(t, seq, refresh);
             if let Some(planned) = c.planned {
@@ -1329,7 +1371,7 @@ impl CompositorHandler for App {
             );
         }
         self.frame_pending = false;
-        self.commit_mailbox();
+        self.commit_next();
     }
     fn surface_enter(
         &mut self,
@@ -1392,7 +1434,7 @@ impl WindowHandler for App {
             if self.screen.is_some() {
                 self.draw_status();
             } else {
-                self.commit_mailbox();
+                self.commit_next();
             }
         } else if self.screen.is_some() {
             self.draw_status();

@@ -7,8 +7,9 @@
 //!   tegra_vde, show fullscreen under rtshell ([`display`]), and log statistics every 5 s and
 //!   every loss burst, and a summary line per session ([`summary`]). `--stats`: the 5-second
 //!   statistics also in the journal (started from Home). `--trace FILE`: one CSV line per frame (timeline and fate).
-//!   `--headless`: no window (step 1). Debug: `--fifo` / `--scheduler`: a timer-driven policy
-//!   ([`fifo`], or the adaptive playout delay [`pacing`]) instead of the mailbox; env
+//!   `--headless`: no window (step 1). Debug: `--mailbox` (the default presentation before
+//!   2026-12-12, instead of [`elastic`]); `--fifo` / `--scheduler`: a timer-driven policy
+//!   ([`fifo`], or the adaptive playout delay [`pacing`]); env
 //!   `ANNEX_MARGIN_MS` (how long before its vblank they commit), `ANNEX_PLAYOUT_MS` (with
 //!   `--scheduler`: a fixed playout delay D). `--no-circles`: no touch circles. `--verify DIR`:
 //!   see [`verify`].
@@ -32,6 +33,7 @@ mod clock;
 mod connection;
 mod decode;
 mod display;
+mod elastic;
 mod fifo;
 mod net;
 mod pacing;
@@ -108,9 +110,10 @@ struct Args {
     no_circles: bool,
     scheduler: bool,
     fifo: bool,
+    mailbox: bool,
 }
 
-const USAGE: &str = "usage: annex [--stats] [--seconds N] [--trace FILE] [--headless | --fifo | --scheduler] [--no-circles] [--verify DIR] | \
+const USAGE: &str = "usage: annex [--stats] [--seconds N] [--trace FILE] [--headless | --mailbox | --fifo | --scheduler] [--no-circles] [--verify DIR] | \
                      annex --bench-crypto [DATAGRAMS] | \
                      annex --replay TRACE [--margin-ms M] [--depth N] [--trim-s S] | \
                      annex --replay TRACE --scheduler [--margin-ms M] [--playout-ms D] [--budget N] \
@@ -125,6 +128,7 @@ fn parse_args() -> Result<Args> {
         no_circles: false,
         scheduler: false,
         fifo: false,
+        mailbox: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -140,6 +144,7 @@ fn parse_args() -> Result<Args> {
             "--no-circles" => args.no_circles = true,
             "--scheduler" => args.scheduler = true,
             "--fifo" => args.fifo = true,
+            "--mailbox" => args.mailbox = true,
             "--replay" => {
                 let path = it.next().ok_or("--replay needs a trace")?;
                 let mut sched = pacing::Config::default();
@@ -296,6 +301,7 @@ fn run() -> Result<()> {
             shared.clone(),
             args.trace.as_deref(),
             policy,
+            args.mailbox,
             !args.no_circles,
         )?)
     };

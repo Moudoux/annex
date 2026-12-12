@@ -25,7 +25,7 @@ Cargo workspace (PLAN.md section 5):
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
 - `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
-  window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images, fade timing and the taps-only rule `Tracker`; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
+  window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `elastic.rs` (the default presentation policy: elastic FIFO + come-down rule, pure logic), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images, fade timing and the taps-only rule `Tracker`; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
   presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
   trace, runs on the PC), `stats.rs`, `summary.rs` (per-session summary line), `connection.rs` (the connection thread: search -> pair -> stream -> lost,
   retries, per-session threads), `status/` (status screens: `Screen` texts/layout, `font.rs` bitmap font from
@@ -55,9 +55,11 @@ Cargo workspace (PLAN.md section 5):
   `scratch/m3/display/run.sh clip|motion SECS NAME [args]` runs it with a trace and fetches rtshell's log
   (`analyze.py` summarises a trace; `ui.sh NAME` adds Control Center and Home and back through rtshell's input
   scripts). annex: `--stats` (5-s statistics also in the journal; a `session N summary` line is always
-  logged). annex debug: `--headless`, `--fifo`, `--scheduler`, `--no-circles`, `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`,
-`ANNEX_CIRCLE_COMMIT=fold`; the default
-  presentation is the mailbox (PLAN 4.4).
+  logged). annex debug: `--headless`, `--mailbox`, `--fifo`, `--scheduler`, `--no-circles`, `ANNEX_ELASTIC=W,S`,
+  `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`, `ANNEX_CIRCLE_COMMIT=fold`; the default presentation is the elastic FIFO
+  (PLAN 4.4; `scratch/m4/sim/sim3.py` simulates the callback-driven policies on a trace).
+  `UI_MODE=clip scratch/m3/display/ui.sh NAME` with `just daemon-clip`: on KWin capture the scripted
+  gestures are injected on the PC and move the test window.
 
 ## Invariants (never break these)
 
