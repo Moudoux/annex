@@ -25,12 +25,15 @@ use objc2_core_video::{
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
+    kVTCompressionPropertyKey_CalculateMeanSquaredError,
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_H264EntropyMode,
     kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_PixelTransferProperties, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CAVLC,
     kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, kVTProfileLevel_H264_Main_AutoLevel,
+    kVTSampleAttachmentKey_QualityMetrics,
+    kVTSampleAttachmentQualityMetricsKey_LumaMeanSquaredError,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 use tracing::warn;
@@ -41,6 +44,10 @@ use crate::sender::EncodedFrame;
 /// Average, as on Linux. No DataRateLimits: together with PixelTransferProperties it makes the
 /// encoder ignore the average (30-37 Mbit/s measured, macOS 27.2).
 const BITRATE: i32 = 12_000_000;
+
+/// An encoded picture and its luma mean squared error against the source (1.0 = 48 dB), if
+/// VideoToolbox reports it.
+pub type Encoded = (EncodedFrame, Option<f32>);
 
 pub struct Encoder {
     session: CFRetained<VTCompressionSession>,
@@ -138,6 +145,15 @@ impl Encoder {
                     VTSessionSetProperty(&session, key, Some(value)),
                 )?;
             }
+            // For refining coarse pictures; without it there is only no refinement.
+            let status = VTSessionSetProperty(
+                &session,
+                kVTCompressionPropertyKey_CalculateMeanSquaredError,
+                Some(CFBoolean::new(true)),
+            );
+            if status != 0 {
+                warn!("the encoder reports no picture quality (error {status}): no refinement");
+            }
             check("prepare the encoder", session.prepare_to_encode_frames())?;
             Ok(Self {
                 session,
@@ -185,7 +201,8 @@ impl Encoder {
         self.submit(&scratch, capture_us, force_keyframe, move |r| {
             let _ = tx.send(r);
         })?;
-        rx.recv().map_err(|_| "the encoder gave no answer")?
+        let encoded = rx.recv().map_err(|_| "the encoder gave no answer")??;
+        Ok(encoded.map(|(frame, _)| frame))
     }
 
     /// Encode a picture without copying it. `done` runs once, on VideoToolbox's thread and in
@@ -195,7 +212,7 @@ impl Encoder {
         picture: &CVPixelBuffer,
         capture_us: u64,
         force_keyframe: bool,
-        done: impl Fn(Result<Option<EncodedFrame>>) + Send + 'static,
+        done: impl Fn(Result<Option<Encoded>>) + Send + 'static,
     ) -> Result<()> {
         let t0 = Instant::now();
         let first = *self.first_us.get_or_insert(capture_us);
@@ -208,12 +225,13 @@ impl Encoder {
                 let frame = match (status, unsafe { sample.as_ref() }) {
                     (0, None) => Ok(None),
                     (0, Some(s)) => read_sample(s).map(|(data, keyframe)| {
-                        Some(EncodedFrame {
+                        let frame = EncodedFrame {
                             data,
                             keyframe,
                             capture_us,
                             encode_us: t0.elapsed().as_micros() as u32,
-                        })
+                        };
+                        Some((frame, luma_mse(s)))
                     }),
                     (s, _) => Err(format!("VideoToolbox error {s}").into()),
                 };
@@ -323,18 +341,36 @@ fn read_sample(sample: &CMSampleBuffer) -> Result<(Vec<u8>, bool)> {
     }
 }
 
-/// Whether the (first) sample's attachment `key` is true; absent means false.
-unsafe fn attachment_is_true(sample: &CMSampleBuffer, key: &CFString) -> bool {
+/// Whether the sample's attachment `key` is true; absent means false.
+fn attachment_is_true(sample: &CMSampleBuffer, key: &CFString) -> bool {
+    attachment(sample, key)
+        .and_then(|v| v.downcast::<CFBoolean>().ok())
+        .is_some_and(|b| b.as_bool())
+}
+
+/// The (first) sample's attachment `key`.
+pub fn attachment(sample: &CMSampleBuffer, key: &CFString) -> Option<CFRetained<CFType>> {
     // SAFETY: CoreMedia documents an array of dictionaries with CFString keys.
     unsafe {
-        let Some(all) = sample.sample_attachments_array(false) else {
-            return false;
-        };
+        let all = sample.sample_attachments_array(false)?;
         let all = CFRetained::cast_unchecked::<CFArray<CFDictionary<CFString, CFType>>>(all);
-        all.get(0)
-            .and_then(|d| d.get(key))
-            .and_then(|v| v.downcast::<CFBoolean>().ok())
-            .is_some_and(|b| b.as_bool())
+        all.get(0)?.get(key)
+    }
+}
+
+/// The encoder's own measure of a frame's quality.
+fn luma_mse(sample: &CMSampleBuffer) -> Option<f32> {
+    // SAFETY: constant strings of VideoToolbox, which documents a dictionary of numbers with
+    // CFString keys.
+    unsafe {
+        let metrics = attachment(sample, kVTSampleAttachmentKey_QualityMetrics)?
+            .downcast::<CFDictionary>()
+            .ok()?;
+        CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(metrics)
+            .get(kVTSampleAttachmentQualityMetricsKey_LumaMeanSquaredError)?
+            .downcast::<CFNumber>()
+            .ok()?
+            .as_f32()
     }
 }
 
@@ -368,6 +404,38 @@ mod tests {
         assert!(annex_b(&[0, 0, 0, 3, 1], &mut out).is_err());
         assert!(annex_b(&[0, 0, 0, 0], &mut out).is_err());
         assert!(annex_b(&[0, 0], &mut out).is_err());
+    }
+
+    /// What refining relies on: the reported error is there and falls with repeats.
+    #[test]
+    fn repeats_refine_a_sudden_change() {
+        let (w, h) = (1366usize, 768usize);
+        let mut enc = Encoder::new(w as u16, h as u16).unwrap();
+        let picture = pixel_buffer(w, h).unwrap();
+        let mut seed = 1u32;
+        // SAFETY: rows of at least `w` * 4 bytes while locked.
+        unsafe {
+            CVPixelBufferLockBaseAddress(&picture, CVPixelBufferLockFlags(0));
+            let base = CVPixelBufferGetBaseAddress(&picture).cast::<u8>();
+            let stride = CVPixelBufferGetBytesPerRow(&picture);
+            for (y, x) in (0..h).flat_map(|y| (0..w * 4).map(move |x| (y, x))) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *base.add(y * stride + x) = (x / 12 + y / 8) as u8 / 2 + (seed >> 27) as u8;
+            }
+            CVPixelBufferUnlockBaseAddress(&picture, CVPixelBufferLockFlags(0));
+        }
+        let (tx, rx) = mpsc::channel();
+        let mse: Vec<f32> = (0..15u64)
+            .map(|n| {
+                let tx = tx.clone();
+                enc.submit(&picture, 1_000 + n * 30_000, false, move |r| {
+                    tx.send(r.unwrap().expect("a frame").1).unwrap();
+                })
+                .unwrap();
+                rx.recv().unwrap().expect("VideoToolbox reports the error")
+            })
+            .collect();
+        assert!(mse[14] < mse[0] / 2.0, "{mse:?}");
     }
 
     /// The limits of tegra_vde and of `annex`'s parser (needs a Mac with a hardware encoder).

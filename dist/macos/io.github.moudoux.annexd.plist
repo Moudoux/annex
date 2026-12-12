@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LaunchAgent: annexd at login (`just mac-install` fills in @HOME@). Like dist/annexd.service:
+     restarted after a failure, not after a normal stop. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.moudoux.annexd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/annexd.app/Contents/MacOS/annexd</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>io.github.moudoux.annexd</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Logs/annexd.log</string>
+</dict>
+</plist>

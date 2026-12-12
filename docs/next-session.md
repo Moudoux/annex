@@ -1,5 +1,12 @@
 # Next session
 
+Updated 2026-12-12 ~23:00 (on the Mac): **macOS refines coarse pictures too** (PLAN 4.7) and annexd.app is
+installed in /Applications (`just mac-install`). VideoToolbox measured on synthetic scenes, decoded against the source:
+drags 54-55 dB during and after (repeats change nothing, as on Linux); a sudden change 41-44 dB on a smooth picture
+(49 dB after 2-3 repeats), 31 dB on a very grainy one (48.5 dB after 12, ~1.3 MB). On the virtual monitor: error 4.1 -> 0.8
+in 6 repeats; one picture stayed at 2.5 for all 20. `Refine::new` now takes the limit (Linux: QP 12, unchanged).
+It starts at login (LaunchAgent `dist/macos/`). The Surface has not streamed from this version yet. Before that:
+
 Updated 2026-12-12 ~22:50 (on the PC): **choosing between PCs when several run annexd: built and committed**
 (PLAN 4.1, `crates/annex/src/net/discover.rs`, the `Choose`/`Connecting` screens). Only `annex` changes: no wire
 change, annexd stays as it is on the PC and the Mac. On the Surface (dev build, `~/annex/annex`), with the real PC and a
@@ -27,7 +34,7 @@ purple/green patches in flat translucent areas after dragging a window, with the
   (PLAN 4.3). Real `capture.rs` on a fake PipeWire source (`captest.sh`): full change 37.1 -> 48.0 dB with 11 repeats
   in 235 ms, 248 KB; six cursor-sized changes and a 1-s drag: no repeats. `just check` passes. Not run with KWin or the
   Surface. A forced keyframe makes a clean photo picture worse (50 -> 37 dB).
-- Open: macOS has no refinement (VideoToolbox gives no QP; needs measuring on the Mac); a keyframe requested while the
+- Open: (macOS refinement: done, see above) a keyframe requested while the
   screen is still and the picture is good still waits for the next change.
 Before that:
 

@@ -246,7 +246,7 @@ PC (annexd)                                          Surface (annex)
   source (a locked session paints nothing on the virtual output); `ANNEX_LOG=debug`.
 - Frames only when KWin sends them (damage). On no new frame for 1 s send a small
   keep-alive so the Surface knows the link is up.
-- A coarse picture is refined (`refine.rs`, built 2026-12-12, Linux only so far): a sudden large change hits the
+- A coarse picture is refined (`refine.rs`, built 2026-12-12; macOS: 4.7): a sudden large change hits the
   VBV, so its frame has QP ~29 (37 dB) and would stay until the next change. When nothing new came for 50 ms
   and NVENC's average QP of the last frame is above 12, the same picture is encoded again every ~17 ms until it is
   at 12 or below (at most 20 times; measured 11-12 times, ~250 KB, 48 dB). Drags and small changes (cursor, typing)
@@ -396,7 +396,7 @@ PC (annexd)                                          Surface (annex)
 
 ### 4.7 macOS daemon
 
-`annexd` also runs on a Mac (Apple silicon; added 2026-12-12; written for macOS 14+, tested only on
+`annexd` also runs on a Mac (Apple silicon; added 2026-12-12; written for macOS 14.4+, tested only on
 27.2, M1 Pro). Protocol, session, sender and the Surface app are the same; the platform modules
 (`capture`, `encode`, `input`, `notify`, `screencast`) have macOS versions with the same interfaces
 in `crates/annexd/src/mac/`, chosen in `main.rs`.
@@ -413,9 +413,14 @@ in `crates/annexd/src/mac/`, chosen in `main.rs`.
   twice: `YCbCrMatrix` only labels the stream, `PixelTransferProperties` does the conversion.
   `DataRateLimits` together with the latter breaks the rate control (30-37 Mbit/s). The VBV properties
   would cap frames at ~85 KB but cost 7 ms per frame (18 ms, over the 60 Hz budget).
+- Refining coarse pictures (4.3): same `refine.rs`, on its own thread. VideoToolbox reports no QP but the luma mean
+  squared error of each frame (`CalculateMeanSquaredError`, macOS 14.4); limit 1.0 = 48 dB. The repeat interval counts
+  from the encoder's answer, so ~28 ms. Drags come out at 54-55 dB and aren't repeated.
 - Pairing: a CFUserNotification alert; Reject is the default button.
 - Permission: Screen Recording, given to `target/annexd.app` (`just mac-app`), not to the terminal.
   Signed with a certificate (`ANNEX_SIGN`) it survives rebuilds; ad hoc it doesn't.
+
+- Start: a LaunchAgent in the login session, restarted after failures only (like the systemd unit).
 
 ## 5. Layout
 

@@ -53,6 +53,26 @@ mac-app:
     cp target/release/annexd target/annexd.app/Contents/MacOS/annexd
     codesign --force --sign "{{env("ANNEX_SIGN", "-")}}" target/annexd.app
 
+mac_agent := "io.github.moudoux.annexd"
+
+# macOS: install annexd.app in /Applications and (re)start it, now and at every login
+[macos]
+mac-install: mac-app
+    -launchctl bootout gui/$(id -u)/{{mac_agent}} 2>/dev/null
+    -pkill -TERM -f '^/Applications/annexd.app/Contents/MacOS/annexd'
+    sleep 3
+    rm -rf /Applications/annexd.app
+    cp -R target/annexd.app /Applications/annexd.app
+    mkdir -p ~/Library/LaunchAgents
+    sed "s|@HOME@|$HOME|" dist/macos/{{mac_agent}}.plist > ~/Library/LaunchAgents/{{mac_agent}}.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{{mac_agent}}.plist
+
+# macOS: stop annexd and remove it
+[macos]
+mac-uninstall:
+    -launchctl bootout gui/$(id -u)/{{mac_agent}}
+    rm -rf ~/Library/LaunchAgents/{{mac_agent}}.plist /Applications/annexd.app
+
 # What `just check` does, for the crates that build on macOS
 [macos]
 check-mac:

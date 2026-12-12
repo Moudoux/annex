@@ -52,7 +52,7 @@ Not done yet: following the Surface's rotation (portrait mode).
 - PipeWire.
 
 **Or a Mac** (experimental, without touch)
-- Apple silicon with a recent macOS (tested on macOS 27.2). `just mac-app` builds `target/annexd.app`; it needs the
+- Apple silicon with a recent macOS (tested on macOS 27.2). `just mac-install` installs `annexd.app` and starts it at login; it needs the
   Screen Recording permission. The virtual monitor uses a private macOS API.
 
 **Surface RT**

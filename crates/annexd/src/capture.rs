@@ -26,6 +26,10 @@ use crate::encode::Encoder;
 use crate::refine::Refine;
 use crate::sender::{EncodedFrame, Input};
 
+/// Average QP up to which a picture isn't refined. Measured: 48.1 dB at this QP, and repeating
+/// down to QP 5 adds only 0.7 dB.
+const GOOD_QP: f32 = 12.0;
+
 pub struct Capture {
     quit: pw::channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
@@ -188,7 +192,7 @@ fn run(
         out,
         error: Rc::new(RefCell::new(None)),
         counts: Counts::default(),
-        refine: Refine::default(),
+        refine: Refine::new(GOOD_QP),
         repeat_at: None,
     }));
     let error = data.borrow().error.clone();
