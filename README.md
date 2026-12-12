@@ -15,7 +15,7 @@ general screen-sharing tool.
 - **Discovery and pairing.** annexd broadcasts a small beacon on the LAN (UDP 47800). The Surface connects
   to it over TCP (47801) with a Noise `XX` handshake. The first time, both screens show the same 4-digit
   code and Plasma shows an Accept/Reject notification. After that, the keys are remembered on both sides and
-  the Surface connects without asking. Nothing unpaired can see the screen or send input.
+  the Surface connects without asking. If several PCs run annexd, the Surface asks which one to use. Nothing unpaired can see the screen or send input.
 - **Encryption.** Video, touch and control are all encrypted and authenticated (Noise; ChaCha20-Poly1305).
 - **Video.** H.264 from NVENC, split into datagrams that never fragment. Lost datagrams are fetched again
   with NACKs, so a keyframe is only needed after a real outage.

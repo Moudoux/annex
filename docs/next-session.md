@@ -1,5 +1,16 @@
 # Next session
 
+Updated 2026-12-12 ~22:50 (on the PC): **choosing between PCs when several run annexd: built and committed**
+(PLAN 4.1, `crates/annex/src/net/discover.rs`, the `Choose`/`Connecting` screens). Only `annex` changes: no wire
+change, annexd stays as it is on the PC and the Mac. On the Surface (dev build, `~/annex/annex`), with the real PC and a
+fake second one (beacons on the Surface's loopback, nothing listening): question on screen ~150 ms after the search starts;
+tapping the fake one -> "didn't answer", a tap there -> asked again -> archlinux tapped -> first frame 320 ms later.
+One PC: taken after 1303-1351 ms, launch -> first frame 1697-1773 ms (was ~610 ms: the price of looking for others).
+`just check` passes. **Not tried: the real Mac; a lost stream with both in sight** (unit tested).
+Packages pinned to this commit: annexd 0.1.0-3 (arch-config; annexd itself is unchanged since -2) and annex 0.1.0-2
+(surface-rt `build/repo/annex/PKGBUILD`). Until the user installs the latter, Home starts 0.1.0-1 without this.
+The Surface now runs kernel 7.0.1-8 (8 bits per colour). Before that:
+
 Updated 2026-12-12 late evening (on the PC): **image quality: cause found, two fixes built, not tried by
 the user yet**; annexd 0.1.0-2 has the second one (scripts in `scratch/quality/`; its clips are deleted, `gen.py` and `cut.py` make them again). The user saw
 purple/green patches in flat translucent areas after dragging a window, with the Mac and the Linux daemon.
@@ -25,7 +36,7 @@ Paired with the Surface (its annex unchanged) and streaming over Wi-Fi on both e
 6.5-7.2 Mbit/s, encode p50 11.4-12.3 ms, capture->sent p50 12.4-13.2 / p99 16.5-17.2 ms, a few NACKs per 10 s, no
 keyframe requests, 6 % of a core, 34 MB RSS. Surface-side latency, skips and repeats not measured (no SSH from the
 Mac). Linux annexd: clippy and tests pass in an Arch container after the split; not run on the PC yet.
-Open: choosing between PC and Mac when both run (the Surface takes the first paired one); start at login on the
+Open: start at login on the
 Mac; keyframes of 200-500 KB on busy pictures; Surface circles with a host that ignores touch; `annexd` on the PC
 was stopped by the user for this test (start it again). Before that:
 

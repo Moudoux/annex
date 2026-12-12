@@ -202,6 +202,27 @@ impl Canvas<'_> {
         }
     }
 
+    /// A filled rectangle with rounded, antialiased corners, inside the canvas.
+    pub fn rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, rgb: u32) {
+        let r = radius as f32;
+        let mut alpha = vec![255u8; (w * h) as usize];
+        for cy in 0..radius {
+            for cx in 0..radius {
+                let (dx, dy) = (r - cx as f32 - 0.5, r - cy as f32 - 0.5);
+                let a = ((r - dx.hypot(dy) + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+                for (px, py) in [
+                    (cx, cy),
+                    (w - 1 - cx, cy),
+                    (cx, h - 1 - cy),
+                    (w - 1 - cx, h - 1 - cy),
+                ] {
+                    alpha[(py * w + px) as usize] = a;
+                }
+            }
+        }
+        self.blend_alpha(x, y, w as usize, h as usize, &alpha, rgb);
+    }
+
     /// Blend `rgb` through an alpha bitmap at (x, y), clipped to the canvas.
     fn blend_alpha(&mut self, x: i32, y: i32, w: usize, h: usize, alpha: &[u8], rgb: u32) {
         let src = [

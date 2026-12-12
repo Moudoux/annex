@@ -6,11 +6,15 @@
 
 pub mod font;
 
+use annex_keys::PublicKey;
 use font::{Canvas, Font, Size};
 
-/// rtshell's dark theme (`assets/themes/dark.toml` in surface-rt): background, text,
-/// text_dim, accent.
+use crate::net::discover::Choice;
+
+/// rtshell's dark theme (`assets/themes/dark.toml` in surface-rt): background, surface
+/// (cards), text, text_dim, accent.
 const BACKGROUND: u32 = 0x14161b;
+const CARD: u32 = 0x1f232b;
 const TEXT: u32 = 0xeef0f4;
 const TEXT_DIM: u32 = 0x9aa3b2;
 const ACCENT: u32 = 0x5b8cff;
@@ -18,6 +22,17 @@ const ACCENT: u32 = 0x5b8cff;
 const MARGIN: i32 = 80;
 /// Extra space between the pairing code's digits, px.
 const CODE_SPACING: i32 = 28;
+
+/// The Choose screen's cards, px: size, space between them, corner radius, inner margin, and
+/// the space under the heading.
+const CARD_W: i32 = 640;
+const CARD_H: i32 = 96;
+const CARD_GAP: i32 = 16;
+const CARD_RADIUS: i32 = 16;
+const CARD_PAD: i32 = 32;
+const CARDS_TOP: i32 = 40;
+/// More PCs than this aren't offered (the last in order are new ones).
+const MAX_CARDS: usize = 5;
 
 /// Longest PC name shown, px at heading size: a long name is shortened, not the sentence
 /// around it.
@@ -32,6 +47,10 @@ fn name(pc: &str) -> String {
 pub enum Screen {
     /// Waiting for a beacon; `pc`: the PC whose stream was lost (reconnecting).
     Searching { pc: Option<String> },
+    /// Several PCs run annexd: a tap on one connects to it.
+    Choose { pcs: Vec<Choice> },
+    /// The PC the user chose, until it answers.
+    Connecting { pc: String },
     /// Paired and streaming starts: shown until the first frame.
     Connected { pc: String },
     /// A new PC: the code, and waiting for Accept there.
@@ -39,30 +58,63 @@ pub enum Screen {
     /// The PC said no (or nobody answered within its 60 s): annexd ignores this device until
     /// it restarts. A tap tries again.
     Rejected { pc: String, timed_out: bool },
-    /// Another device is connected to the PC (or our previous session hasn't ended there).
+    /// Another device is connected to the PC (or our previous session hasn't ended there). A
+    /// tap looks for any PC.
     Busy { pc: String },
-    /// The PC can't stream to us (`why`: one sentence).
+    /// The PC can't stream to us (`why`: one sentence). A tap looks for any PC.
     Failed { pc: String, why: String },
 }
 
 impl Screen {
     /// A tap anywhere asks the connection to try again.
     pub fn tap_retries(&self) -> bool {
-        matches!(self, Screen::Rejected { .. })
+        matches!(
+            self,
+            Screen::Rejected { .. } | Screen::Busy { .. } | Screen::Failed { .. }
+        )
+    }
+
+    /// The PCs with a card.
+    fn cards(&self) -> &[Choice] {
+        match self {
+            Screen::Choose { pcs } => &pcs[..pcs.len().min(MAX_CARDS)],
+            _ => &[],
+        }
+    }
+
+    /// Whether the user can choose this PC here.
+    pub fn offers(&self, key: &PublicKey) -> bool {
+        self.cards().iter().any(|c| &c.key == key)
+    }
+
+    /// The PC whose card is at `position` on a `width` x `height` screen.
+    pub fn choice_at(&self, width: i32, height: i32, position: (f64, f64)) -> Option<PublicKey> {
+        let cards = self.cards();
+        let (x, top) = cards_origin(width, height, cards.len());
+        let (px, py) = (position.0 - f64::from(x), position.1 - f64::from(top));
+        if px < 0.0 || px >= f64::from(CARD_W) || py < 0.0 {
+            return None;
+        }
+        let step = f64::from(CARD_H + CARD_GAP);
+        if py % step >= f64::from(CARD_H) {
+            return None; // between two
+        }
+        cards.get((py / step) as usize).map(|c| c.key)
     }
 
     /// Keep the screen on (someone is looking at it); searching may let it blank.
     pub fn keeps_screen_on(&self) -> bool {
-        matches!(self, Screen::Pairing { .. } | Screen::Connected { .. })
+        matches!(
+            self,
+            Screen::Pairing { .. } | Screen::Connecting { .. } | Screen::Connected { .. }
+        )
     }
 
     /// One line for the log.
     pub fn summary(&self) -> String {
-        self.lines()
-            .iter()
-            .map(|l| l.text.clone())
-            .collect::<Vec<_>>()
-            .join(" / ")
+        let lines = self.lines().into_iter().map(|l| l.text);
+        let cards = self.cards().iter().map(|c| c.name.clone());
+        lines.chain(cards).collect::<Vec<_>>().join(" / ")
     }
 
     fn lines(&self) -> Vec<Line> {
@@ -77,6 +129,8 @@ impl Screen {
                 h(format!("Reconnecting to {}\u{2026}", name(pc))),
                 b("Waiting for the PC: is it awake, and is annexd running?"),
             ],
+            Screen::Choose { .. } => vec![h("Which PC?".into())],
+            Screen::Connecting { pc } => vec![h(format!("Connecting to {}\u{2026}", name(pc)))],
             Screen::Connected { pc } => vec![h(format!("Connected to {}", name(pc)))],
             Screen::Pairing { pc, code } => vec![
                 h(format!("Pair with {}", name(pc))),
@@ -96,9 +150,13 @@ impl Screen {
             ],
             Screen::Busy { pc } => vec![
                 h(format!("{} is showing on another device", name(pc))),
-                b("annex connects as soon as it is free."),
+                b("annex connects as soon as it is free. Tap to look for another PC."),
             ],
-            Screen::Failed { pc, why } => vec![h(format!("Can't show {}", name(pc))), b(why)],
+            Screen::Failed { pc, why } => vec![
+                h(format!("Can't show {}", name(pc))),
+                b(why),
+                b("Tap to look for another PC."),
+            ],
         }
     }
 
@@ -106,6 +164,10 @@ impl Screen {
     pub fn draw(&self, canvas: &mut Canvas) {
         canvas.fill(BACKGROUND);
         let font = Font::get();
+        if let Screen::Choose { .. } = self {
+            self.draw_cards(canvas, font);
+            return;
+        }
         let max = canvas.width - 2 * MARGIN;
         let mut lines = self.lines();
         for l in &mut lines {
@@ -141,6 +203,47 @@ impl Screen {
             y = baseline + e.1;
         }
     }
+
+    /// The Choose screen: the heading, and a card per PC.
+    fn draw_cards(&self, canvas: &mut Canvas, font: &Font) {
+        let cards = self.cards();
+        let (x, mut y) = cards_origin(canvas.width, canvas.height, cards.len());
+        for l in self.lines() {
+            let baseline = y - CARDS_TOP - font.metrics(l.size).1;
+            let x = (canvas.width - l.width(font)) / 2;
+            font.draw(canvas, l.size, &l.text, x, baseline, l.rgb);
+        }
+        let baseline = |size| {
+            let (above, below) = font.metrics(size);
+            (CARD_H - above - below) / 2 + above
+        };
+        for c in cards {
+            canvas.rounded_rect(x, y, CARD_W, CARD_H, CARD_RADIUS, CARD);
+            let mut room = CARD_W - 2 * CARD_PAD;
+            if !c.paired {
+                let note = "Not paired yet";
+                let w = font.width(Size::Body, note);
+                let at = (x + CARD_W - CARD_PAD - w, y + baseline(Size::Heading));
+                font.draw(canvas, Size::Body, note, at.0, at.1, TEXT_DIM);
+                room -= w + CARD_PAD;
+            }
+            let name = font.fit(Size::Heading, &c.name, room);
+            let at = (x + CARD_PAD, y + baseline(Size::Heading));
+            font.draw(canvas, Size::Heading, &name, at.0, at.1, TEXT);
+            y += CARD_H + CARD_GAP;
+        }
+    }
+}
+
+/// Top left corner of the first of `n` cards; they and the heading above are centred.
+fn cards_origin(width: i32, height: i32, n: usize) -> (i32, i32) {
+    let (above, below) = Font::get().metrics(Size::Heading);
+    let heading = above + below + CARDS_TOP;
+    let cards = n as i32 * (CARD_H + CARD_GAP) - CARD_GAP;
+    (
+        (width - CARD_W) / 2,
+        (height - heading - cards) / 2 + heading,
+    )
 }
 
 struct Line {
@@ -212,6 +315,41 @@ mod tests {
         (rows[0], *rows.last().unwrap())
     }
 
+    fn choose(names: &[&str]) -> Screen {
+        let pcs = names.iter().enumerate().map(|(i, n)| Choice {
+            key: [i as u8; 32],
+            name: (*n).to_owned(),
+            paired: i < 2,
+        });
+        Screen::Choose { pcs: pcs.collect() }
+    }
+
+    #[test]
+    fn a_tap_finds_the_card_drawn_there() {
+        for n in 2..=7 {
+            let s = choose(&["a"; 7][..n]);
+            let d = render(&s);
+            let (w, h) = (W as i32, H as i32);
+            let mut hit = Vec::new();
+            for y in 0..H {
+                // Left of the names: card colour exactly where a tap counts.
+                let at = (y * W + (W - CARD_W as usize) / 2 + 20) * 4;
+                let drawn = d[at..at + 3] == CARD.to_le_bytes()[..3];
+                let key = s.choice_at(w, h, (f64::from((w - CARD_W) / 2 + 20), y as f64 + 0.5));
+                assert_eq!(drawn, key.is_some(), "{n} PCs, y {y}");
+                hit.extend(key);
+            }
+            hit.dedup();
+            let want: Vec<PublicKey> = (0..n.min(MAX_CARDS)).map(|i| [i as u8; 32]).collect();
+            assert_eq!(hit, want);
+            assert!(want.iter().all(|k| s.offers(k)) && !s.offers(&[9; 32]));
+            assert_eq!(s.choice_at(w, h, (10.0, 384.0)), None);
+            assert_eq!(s.choice_at(w, h, (f64::from(w) - 10.0, 384.0)), None);
+        }
+        let other = Screen::Searching { pc: None };
+        assert_eq!(other.choice_at(W as i32, H as i32, (683.0, 384.0)), None);
+    }
+
     #[test]
     fn every_screen_draws_centred() {
         let pc = "archlinux".to_owned();
@@ -220,6 +358,9 @@ mod tests {
             Screen::Searching {
                 pc: Some(pc.clone()),
             },
+            choose(&["archlinux", "MacBook-Pro"]),
+            choose(&["a", "b", "c", "d", "e"]),
+            Screen::Connecting { pc: pc.clone() },
             Screen::Connected { pc: pc.clone() },
             Screen::Pairing {
                 pc: pc.clone(),
@@ -297,6 +438,25 @@ fn dump_screens() {
                 pc: Some(pc.clone()),
             },
         ),
+        (
+            "choose",
+            Screen::Choose {
+                pcs: [
+                    ("archlinux", true),
+                    ("MacBook-Pro", true),
+                    ("new-pc", false),
+                ]
+                .iter()
+                .enumerate()
+                .map(|(i, (name, paired))| Choice {
+                    key: [i as u8; 32],
+                    name: (*name).into(),
+                    paired: *paired,
+                })
+                .collect(),
+            },
+        ),
+        ("connecting", Screen::Connecting { pc: pc.clone() }),
         ("connected", Screen::Connected { pc: pc.clone() }),
         (
             "pairing",

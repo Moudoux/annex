@@ -85,8 +85,10 @@ pub struct Shared {
     pub control: Mutex<Option<net::Control>>,
     /// The current session's number (annex's own count from 1; frames carry it).
     pub session: AtomicU64,
-    /// A tap on a status screen that offers to try again (Rejected).
+    /// A tap on a status screen that offers to try again (Rejected, Busy, Failed).
     pub retry: AtomicBool,
+    /// The PC tapped on the Choose screen.
+    pub chosen: Mutex<Option<annex_keys::PublicKey>>,
     /// The current session's display totals for its summary line ([`summary`]).
     pub summary: Mutex<summary::Totals>,
 }

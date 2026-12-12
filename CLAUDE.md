@@ -27,7 +27,7 @@ Cargo workspace (PLAN.md section 5):
   interfaces (PLAN 4.7); a change to one side's interface needs the other.
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
-- `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
+- `crates/annex`: the Surface app (M3): `net/` (`discover.rs`: which PC to take, or ask; PLAN 4.1), `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
   window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `elastic.rs` (the default presentation policy: elastic FIFO + come-down rule, pure logic), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images, fade timing and the taps-only rule `Tracker`; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
   presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
   trace, runs on the PC), `stats.rs`, `summary.rs` (per-session summary line), `connection.rs` (the connection thread: search -> pair -> stream -> lost,
@@ -135,8 +135,8 @@ Cargo workspace (PLAN.md section 5):
   Surface; each Accept adds that throwaway key to annexd's peers.
 - Claude Code holds a `block` sleep inhibitor while it works: `systemctl suspend` from a Claude command does
   nothing. PC sleep tests: the user suspends after Claude's turn; run annex detached on the Surface.
-- annex on the Surface keeps the last PC's address and public key in `~/.cache/annex/last-pc` (not secret) and
-  tries it directly for 30 s while searching; delete it to measure beacon-only discovery.
+- annex on the Surface keeps the last PCs' addresses and public keys in `~/.cache/annex/last-pc` (not secret, one
+  per line, latest first) and tries them directly for 30 s while searching; delete it to measure beacon-only discovery.
 - The U7 Lite's nightly "Channel AI Optimization" (03:00) can move 5 GHz to another channel: check the channel
   (`iw dev mlan0 link` on the Surface) when Wi-Fi numbers change.
 - `gst-launch pipewiresrc` needs `target-object=<object.serial>` (from `pw-cli info <id>`) in

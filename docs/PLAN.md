@@ -113,8 +113,14 @@ PC (annexd)                                          Surface (annex)
   0.0.0.0:47801 and broadcasts the beacon to 255.255.255.255, plus a copy to 127.0.0.1 (the
   PC's own firewall drops its looped-back broadcast, so a local annex-view would see nothing).
   No beacon flags are defined (M1's `INSECURE` is gone).
-- The Surface listens on 47800 and connects to the first beacon whose key it has paired
-  with. If none is paired, it shows the PCs it sees (normally one: it picks it).
+- The Surface listens on 47800, and also tries the PCs it streamed from before (up to 4, `~/.cache/annex/last-pc`)
+  directly at their last address. **Choosing** (2026-12-12, `net/discover.rs`): after the first PC is in sight,
+  others get 1.3 s to show up (a beacon interval plus Wi-Fi delay). One PC, paired or new: taken without asking.
+  Several: the "Which PC?" screen, a card per PC (last used first, then paired, then new; at most 5), a tap
+  connects. A PC not heard for 5 s leaves the list; if one is left, it is taken. After a lost stream, or while a PC is
+  busy or failing, only that PC is considered for 10 s, so an annexd restart never asks; a tap on the
+  Busy/Failed screen ends that. Beacons are unauthenticated: a fake one can make the question appear, nothing more.
+  The cost is launch time: ~1.7 s to the first frame instead of ~0.6 s.
 - Control channel: TCP, `TCP_NODELAY`, Noise `XX` handshake (x25519, ChaCha20-Poly1305,
   BLAKE2s) with static keys on both sides.
 - First contact (unknown peer key): both sides show the same 4-digit code derived from the
@@ -317,7 +323,8 @@ PC (annexd)                                          Surface (annex)
 - Status screens when not streaming (**built 2026-12-12**, M3 step 4; layouts agreed with the user):
   "Looking for your PC…" / "Reconnecting to PC…", "Pair with PC" + the 4-digit code (waiting for Accept),
   "PC didn't accept this device" / "No answer from PC" (tap to try again), "PC is showing on another
-  device", "Can't show PC" (version, capture failure), "Connected to PC" until the first frame. Static, in
+  device", "Can't show PC" (version, capture failure, a chosen PC that doesn't answer), "Which PC?" (4.1),
+  "Connecting to PC…" (after choosing), "Connected to PC" until the first frame. Static, in
   the fullscreen window: an XRGB8888 SHM buffer (at most two), drawn once per screen on the CPU with an
   own bitmap font (Noto Sans Light, what rtshell's UI font resolves to, baked on the PC by
   `crates/annex/fonts/bake.py`; no font library), rtshell's dark theme colours. rtshell composites it; the

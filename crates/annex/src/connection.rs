@@ -2,7 +2,8 @@
 //! over when the stream ends, telling the window which status screen to show.
 //!
 //! ```text
-//! SEARCHING -beacon-> connect -> PAIRING (new PC) -> CONNECTED -first frame-> video
+//! SEARCHING -several PCs-> CHOOSE -tap-> CONNECTING
+//! SEARCHING -one PC-> connect -> PAIRING (new PC) -> CONNECTED -first frame-> video
 //!     ^                  |  Bye(Busy): BUSY, again after 2 s
 //!     |                  |  Bye(Rejected): REJECTED until a tap (annexd ignores us until it restarts)
 //!     |                  |  Bye(Version / Failed): FAILED, again after 5 s
@@ -12,6 +13,10 @@
 //! Each session gets its own control and receive threads and stop flag; the decode thread
 //! and the window outlive sessions, so a reconnect costs no new buffers. A retry after
 //! Busy/Failed keeps that screen while the PC is still in sight, so it doesn't flicker.
+//!
+//! With several PCs running annexd the user chooses ([`net::discover`]). A lost stream, or a
+//! PC that is busy or failed, sticks to that PC for [`STICK_FOR`] before any other is
+//! considered, so restarting annexd never asks; a tap on Busy/Failed ends that at once.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +24,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use annex_keys::Store;
+use annex_keys::{PublicKey, Store};
 use annex_proto::control::{ByeReason, Message};
 use annex_proto::noise::Keypair;
 use tracing::{info, warn};
@@ -27,8 +32,9 @@ use tracing::{info, warn};
 use crate::clock::now_us;
 use crate::decode::worker::DisplayTx;
 use crate::display::ToDisplay;
+use crate::net::discover::{DIRECT_EVERY, Event, Search, Target, discover};
 use crate::net::receive::{Counters, Job};
-use crate::net::{self, ClockSync, ConnectError, Session, Target};
+use crate::net::{self, ClockSync, ConnectError, Session};
 use crate::status::Screen;
 use crate::summary;
 use crate::{Error, Shared};
@@ -44,6 +50,10 @@ const ERROR_RETRY: Duration = Duration::from_secs(1);
 const PAIRING_TIMED_OUT: Duration = Duration::from_secs(59);
 /// A retry keeps the Busy/Failed screen this long before showing "searching" again.
 const KEEP_SCREEN: Duration = Duration::from_secs(3);
+/// Only the PC just streamed from (or tried) is taken for this long; then any PC is.
+const STICK_FOR: Duration = Duration::from_secs(10);
+/// PCs remembered for direct tries.
+const MAX_RECENT: usize = 4;
 
 /// Where screens go: the window, and the log.
 pub struct Ui {
@@ -76,8 +86,8 @@ impl Ui {
     }
 }
 
-/// Where the last PC's address and public key are kept between runs (nothing secret: a
-/// cache; a missing or stale one only costs the direct try).
+/// Where the addresses and public keys of the last PCs are kept between runs (nothing
+/// secret: a cache; a missing or stale one only costs the direct tries).
 fn last_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
@@ -85,26 +95,40 @@ fn last_path() -> Option<std::path::PathBuf> {
     Some(base.join("annex").join("last-pc"))
 }
 
-fn load_last() -> Option<Target> {
-    let text = std::fs::read_to_string(last_path()?).ok()?;
-    parse_last(&text)
+fn load_recent() -> Vec<Target> {
+    last_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| parse_recent(&t))
+        .unwrap_or_default()
 }
 
-fn save_last(t: &Target) {
+fn save_recent(recent: &[Target]) {
     let Some(path) = last_path() else { return };
-    let hex: String = t.key.iter().map(|b| format!("{b:02x}")).collect();
     let r = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, format!("{} {hex}\n", t.addr)));
+        .and_then(|()| std::fs::write(&path, format_recent(recent)));
     if let Err(e) = r {
         warn!("saving {}: {e}", path.display());
     }
 }
 
-/// `"ADDR:PORT HEXKEY"`.
-fn parse_last(text: &str) -> Option<Target> {
-    let (addr, hex) = text.trim().split_once(' ')?;
+/// One PC per line, latest first: `ADDR:PORT HEXKEY`.
+fn format_recent(recent: &[Target]) -> String {
+    let line = |t: &Target| {
+        let hex: String = t.key.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{} {hex}\n", t.addr)
+    };
+    recent.iter().map(line).collect()
+}
+
+fn parse_recent(text: &str) -> Vec<Target> {
+    let targets = text.lines().filter_map(parse_target);
+    targets.take(MAX_RECENT).collect()
+}
+
+fn parse_target(line: &str) -> Option<Target> {
+    let (addr, hex) = line.trim().split_once(' ')?;
     let addr = addr.parse().ok()?;
     let mut key = [0u8; annex_proto::noise::KEY_LEN];
     if hex.len() != key.len() * 2 {
@@ -114,6 +138,17 @@ fn parse_last(text: &str) -> Option<Target> {
         *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
     Some(Target { addr, key })
+}
+
+/// `t` first, its older entry gone. Returns whether anything changed.
+fn remember(recent: &mut Vec<Target>, t: Target) -> bool {
+    if recent.first() == Some(&t) {
+        return false;
+    }
+    recent.retain(|r| r.key != t.key);
+    recent.insert(0, t);
+    recent.truncate(MAX_RECENT);
+    true
 }
 
 /// The ended session's summary line. Frames of it the display still presents are left out
@@ -131,12 +166,15 @@ fn log_summary(shared: &Shared, generation: u64) {
     info!("{}", summary::line(&totals, &c, now_us()));
 }
 
-/// Sleep `d` unless the app stops first (then `false`).
+/// Sleep `d`, less if the user taps to try again; `false` if the app stops.
 fn pause(shared: &Shared, d: Duration) -> bool {
     let until = Instant::now() + d;
     while Instant::now() < until {
         if shared.stop.load(Ordering::Acquire) {
             return false;
+        }
+        if shared.retry.load(Ordering::Acquire) {
+            return true; // discovery takes the tap
         }
         std::thread::sleep(
             Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())),
@@ -155,8 +193,12 @@ pub fn run(
 ) {
     // The PC whose stream was lost (the searching screen says "Reconnecting to ...").
     let mut lost: Option<String> = None;
-    // The last PC streamed from (this run, else the last run's): tried directly.
-    let mut last = load_last();
+    // The PCs streamed from, latest first (from earlier runs too): tried directly.
+    let mut recent = load_recent();
+    // The PC to stick to, and until when.
+    let mut prefer: Option<(PublicKey, Instant)> = None;
+    // The PC the user chose, until it streams.
+    let mut chosen: Option<PublicKey> = None;
     // Retrying after Busy/Failed: keep that screen a while.
     let mut retrying = false;
     // The last refusal was a pairing timeout (a retry is refused at once, without asking).
@@ -168,12 +210,29 @@ pub fn run(
         } else {
             Duration::ZERO
         };
-        let found = net::discover(
+        let search = Search {
             store,
-            &shared.stop,
+            stop: &shared.stop,
+            recent: &recent,
+            prefer,
             slow_after,
-            &mut || ui.show(searching.clone()),
-            last,
+            retry: &shared.retry,
+            can_ask: ui.tx.is_some(),
+        };
+        let mut asked = false;
+        let found = discover(
+            &search,
+            &mut |e| match e {
+                Event::Searching => {
+                    asked = false;
+                    ui.show(searching.clone());
+                }
+                Event::Choose(pcs) => {
+                    asked = true;
+                    ui.show(Screen::Choose { pcs });
+                }
+            },
+            &mut || shared.chosen.lock().unwrap().take(),
         );
         let mut pc = match found {
             Ok(Some(pc)) => pc,
@@ -189,7 +248,16 @@ pub fn run(
         };
         retrying = false;
         let name = pc.name.clone();
-        let direct = pc.is_direct();
+        if asked {
+            chosen = pc.key;
+            ui.show(Screen::Connecting { pc: name.clone() });
+        }
+        // Errors don't extend the time (a PC that always fails must not keep the others out).
+        if let Some(key) = pc.key
+            && prefer.is_none_or(|(k, until)| k != key || Instant::now() >= until)
+        {
+            prefer = Some((key, Instant::now() + STICK_FOR));
+        }
         let r = net::connect(&mut pc, store, keys, &shared.stop, &mut |code| {
             ui.show(Screen::Pairing {
                 pc: name.clone(),
@@ -203,10 +271,11 @@ pub fn run(
                     addr: pc.addr,
                     key: *s.link.remote_key(),
                 };
-                if last != Some(target) {
-                    save_last(&target);
-                    last = Some(target);
+                if remember(&mut recent, target) {
+                    save_recent(&recent);
                 }
+                // A tap that came too late for discovery must not count after this session.
+                shared.retry.store(false, Ordering::Release);
                 let generation = shared.session.fetch_add(1, Ordering::AcqRel) + 1;
                 *shared.summary.lock().unwrap() = summary::Totals::new(generation, now_us());
                 ui.video(generation);
@@ -218,6 +287,8 @@ pub fn run(
                 );
                 log_summary(shared, generation);
                 lost = Some(name);
+                chosen = None;
+                prefer = Some((target.key, Instant::now() + STICK_FOR));
             }
             Err(ConnectError::Stopped) => break,
             Err(ConnectError::Refused { reason, pairing }) => {
@@ -237,6 +308,7 @@ pub fn run(
                         }
                         info!("tapped: trying again");
                         lost = None;
+                        prefer = None;
                         continue;
                     }
                     ByeReason::Version => (
@@ -255,22 +327,32 @@ pub fn run(
                     ),
                     ByeReason::Normal => (Screen::Searching { pc: lost.clone() }, ERROR_RETRY),
                 };
+                shared.retry.store(false, Ordering::Release);
                 ui.show(screen);
                 retrying = true;
                 if !pause(shared, wait) {
                     break;
                 }
+                prefer = pc.key.map(|k| (k, Instant::now() + STICK_FOR));
             }
             Err(ConnectError::Other(e)) => {
                 warn!("connecting to {}: {e}", pc.addr);
-                // Most likely annexd restarting (the old one closing). With a PC to try
-                // directly, discovery tries it every 250 ms anyway: no point waiting longer.
-                let wait = if direct || last.is_some() {
-                    net::DIRECT_EVERY
+                // Most likely annexd restarting (the old one closing). A PC that is tried
+                // directly is tried every 250 ms anyway: no point waiting longer.
+                let wait = if recent.iter().any(|t| Some(t.key) == pc.key) {
+                    DIRECT_EVERY
                 } else {
                     ERROR_RETRY
                 };
-                ui.show(Screen::Searching { pc: lost.clone() });
+                if chosen.is_some() && chosen == pc.key {
+                    ui.show(Screen::Failed {
+                        pc: name,
+                        why: "It didn't answer. Trying again\u{2026}".into(),
+                    });
+                    retrying = true;
+                } else {
+                    ui.show(Screen::Searching { pc: lost.clone() });
+                }
                 if !pause(shared, wait) {
                     break;
                 }
@@ -390,16 +472,43 @@ fn run_session(
 mod tests {
     use super::*;
 
+    fn target(n: u8) -> Target {
+        Target {
+            addr: format!("192.168.1.{n}:47801").parse().unwrap(),
+            key: std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(n)),
+        }
+    }
+
     #[test]
-    fn last_pc_round_trip() {
-        let t = Target {
-            addr: "192.168.1.10:47801".parse().unwrap(),
-            key: std::array::from_fn(|i| i as u8 * 7),
+    fn recent_pcs_round_trip() {
+        let v = vec![target(10), target(11)];
+        let text = format_recent(&v);
+        assert_eq!(parse_recent(&text), v);
+        // One line is what older versions wrote; bad lines are skipped.
+        assert_eq!(parse_recent(text.lines().next().unwrap()), v[..1]);
+        assert_eq!(parse_recent(&format!("192.168.1.9:1 abcd\n{text}")), v);
+        assert_eq!(parse_recent("garbage"), []);
+        assert_eq!(parse_recent(""), []);
+    }
+
+    #[test]
+    fn the_latest_pc_comes_first() {
+        let mut v = Vec::new();
+        assert!(remember(&mut v, target(1)));
+        assert!(!remember(&mut v, target(1)));
+        assert!(remember(&mut v, target(2)));
+        assert!(remember(&mut v, target(1)));
+        assert_eq!(v, [target(1), target(2)]);
+        // A new address replaces the old one.
+        let moved = Target {
+            addr: target(9).addr,
+            ..target(1)
         };
-        let hex: String = t.key.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(parse_last(&format!("{} {hex}\n", t.addr)), Some(t));
-        assert_eq!(parse_last("192.168.1.10:47801 abcd"), None);
-        assert_eq!(parse_last("garbage"), None);
-        assert_eq!(parse_last(""), None);
+        assert!(remember(&mut v, moved));
+        assert_eq!(v, [moved, target(2)]);
+        for n in 3..9 {
+            remember(&mut v, target(n));
+        }
+        assert_eq!(v.len(), MAX_RECENT);
     }
 }

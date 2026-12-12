@@ -258,6 +258,8 @@ struct App {
     seat: SeatState,
     touch: Option<wl_touch::WlTouch>,
     touches: Touches,
+    /// The finger down on a PC of the Choose screen (chosen when it lifts there).
+    pressed: Option<(i32, annex_keys::PublicKey)>,
     /// A touch flush is queued as an idle callback.
     touch_flush: bool,
     /// When the first touch event of the queued flush was handled.
@@ -414,6 +416,7 @@ impl Display {
             seat: SeatState::new(&globals, &qh),
             touch: None,
             touches: Touches::default(),
+            pressed: None,
             touch_flush: false,
             touch_event_us: None,
             circle_flight: HashMap::new(),
@@ -772,6 +775,21 @@ impl App {
         self.draw_status();
     }
 
+    /// The window's size (the panel's until it is known).
+    fn status_size(&self) -> (i32, i32) {
+        if self.size.0 > 0 && self.size.1 > 0 {
+            self.size
+        } else {
+            (1366, 768)
+        }
+    }
+
+    /// The PC offered at `position` (the Choose screen).
+    fn choice_at(&self, position: (f64, f64)) -> Option<annex_keys::PublicKey> {
+        let (w, h) = self.status_size();
+        self.screen.as_ref()?.choice_at(w, h, position)
+    }
+
     /// Draw the wanted screen into a free SHM buffer and commit it.
     fn draw_status(&mut self) {
         let Some(screen) = self.screen.clone() else {
@@ -780,11 +798,7 @@ impl App {
         if !self.configured {
             return; // drawn on configure
         }
-        let (w, h) = if self.size.0 > 0 && self.size.1 > 0 {
-            self.size
-        } else {
-            (1366, 768)
-        };
+        let (w, h) = self.status_size();
         let stride = w * 4;
         if self.status.is_none() {
             match SlotPool::new((stride * h) as usize, &self.shm) {
@@ -1488,6 +1502,7 @@ impl SeatHandler for App {
         if capability == Capability::Touch
             && let Some(t) = self.touch.take()
         {
+            self.pressed = None;
             self.touches.cancel();
             if let Some(c) = self.circles.as_mut() {
                 c.tracker.cancel(now_us());
@@ -1519,6 +1534,9 @@ impl TouchHandler for App {
         if self.screen.as_ref().is_some_and(Screen::tap_retries) {
             self.shared.retry.store(true, Ordering::Release);
         }
+        if self.pressed.is_none() {
+            self.pressed = self.choice_at(position).map(|key| (id, key));
+        }
         self.touches.down(id, position);
         if let Some(c) = self.circles.as_mut() {
             c.tracker.down(id, position, now_us());
@@ -1535,6 +1553,11 @@ impl TouchHandler for App {
         _: u32,
         id: i32,
     ) {
+        if let Some((_, key)) = self.pressed.take_if(|p| p.0 == id)
+            && self.screen.as_ref().is_some_and(|s| s.offers(&key))
+        {
+            *self.shared.chosen.lock().unwrap() = Some(key);
+        }
         self.touches.up(id);
         if let Some(c) = self.circles.as_mut() {
             c.tracker.up(id, now_us());
@@ -1551,6 +1574,12 @@ impl TouchHandler for App {
         id: i32,
         position: (f64, f64),
     ) {
+        if let Some((finger, key)) = self.pressed
+            && finger == id
+            && self.choice_at(position) != Some(key)
+        {
+            self.pressed = None; // slid off it
+        }
         self.touches.motion(id, position);
         if let Some(c) = self.circles.as_mut() {
             c.tracker.motion(id, position, now_us());
@@ -1580,6 +1609,7 @@ impl TouchHandler for App {
     }
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.pressed = None;
         self.touches.cancel();
         if let Some(c) = self.circles.as_mut() {
             c.tracker.cancel(now_us());
