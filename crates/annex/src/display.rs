@@ -20,6 +20,19 @@
 //!   goes into the statistics and, with `--trace FILE`, one CSV line per frame (`annex
 //!   --replay` input).
 //! - Idle inhibit while the window exists; `wp_presentation` feedback for every commit.
+//! - Touch (M3 step 3): `wl_touch` -> [`crate::touch::Touches`] -> `Message::Touch` on the
+//!   control channel. sctk hands over a whole `wl_touch.frame` inside one dispatch but has no
+//!   frame callback, so the frame is sent from a calloop idle callback queued by its first
+//!   event (right after the dispatch). Touches before the session exists are dropped.
+//! - Touch circles ([`crate::circles`]): one small ARGB SHM subsurface per contact (sync mode,
+//!   empty input region), reused; all images drawn once into one pool. They are reconciled
+//!   with the touches in the same idle callback. A subsurface's state (sync mode) and position
+//!   only apply on a parent commit: while video flows the change rides on the next video
+//!   commit (an extra commit makes rtshell render off its cadence, which the mailbox follows:
+//!   measured 88 vs 14 replaced frames per 60 s of dragging); with no video for 40 ms the
+//!   parent gets a bare commit (no buffer: the video stays). A 16 ms timer steps the fade while
+//!   one runs. `--no-circles` (debug) turns them off; `ANNEX_CIRCLE_COMMIT=bare` (debug)
+//!   always commits circle changes at once.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -30,7 +43,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use annex_proto::control::Message;
+use smithay_client_toolkit::compositor::{
+    CompositorHandler, CompositorState, FrameCallbackData, Region,
+};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::dmabuf::{DmabufFeedback, DmabufHandler, DmabufState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -43,7 +59,9 @@ use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
-use smithay_client_toolkit::reexports::client::protocol::{wl_buffer, wl_output, wl_surface};
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_buffer, wl_output, wl_seat, wl_shm, wl_subsurface, wl_surface, wl_touch,
+};
 use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle, WEnum};
 use smithay_client_toolkit::reexports::protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
@@ -53,18 +71,25 @@ use smithay_client_toolkit::reexports::protocols::wp::linux_dmabuf::zv1::client:
 };
 use smithay_client_toolkit::reexports::protocols::wp::presentation_time::client::wp_presentation_feedback;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::touch::TouchHandler;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
+use smithay_client_toolkit::shm::raw::RawPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
+use crate::circles;
 use crate::clock::now_us;
 use crate::decode::Layout;
 use crate::decode::worker::DisplayTx;
 use crate::pacing::{FrameIn, Present};
+use crate::touch::Touches;
 use crate::{Result, Shared};
 
 /// DRM_FORMAT_YUV420: three planes Y, U, V (tegra_vde's YM12).
@@ -73,6 +98,10 @@ const MOD_LINEAR: u64 = 0;
 /// Commits without presentation feedback beyond which no more are made (rtshell stalled).
 const MAX_UNANSWERED: usize = 3;
 const VBLANK_US: u64 = 16_667;
+/// Circle changes wait for the next video commit if the last one is this recent (us).
+const VIDEO_RECENT_US: u64 = 40_000;
+/// ...but at most this long (the video may have stopped).
+const CIRCLE_WAIT: Duration = Duration::from_millis(20);
 /// The PC's frame period (KWin's virtual output: 60.000 Hz).
 const SOURCE_PERIOD_US: f64 = 1_000_000.0 / 60.0;
 
@@ -125,11 +154,42 @@ pub struct DisplayStats {
     pub held_back: u64,
     /// The policy's own report line.
     pub policy: String,
+    /// Touch frames sent to annexd.
+    pub touch_frames: u64,
+    /// First touch event of a dispatch -> the circle change it caused presented, us.
+    pub circle_shown_us: Vec<u32>,
+    /// That circle commit -> presented, us.
+    pub circle_commit_us: Vec<u32>,
 }
 
 pub struct Display {
     event_loop: EventLoop<'static, App>,
     app: App,
+}
+
+/// One touch circle's subsurface (kept and reused after its fade).
+struct Slot {
+    sub: wl_subsurface::WlSubsurface,
+    surface: wl_surface::WlSurface,
+    /// The contact it follows (`None`: free).
+    contact: Option<u8>,
+    /// Position set (buffer top-left, surface px).
+    at: Option<(i32, i32)>,
+    lifted_us: Option<u64>,
+    /// Image attached (`None`: unmapped).
+    shown: Option<usize>,
+}
+
+/// The touch circles' Wayland objects.
+struct CircleLayer {
+    sub: SubcompositorState,
+    /// Holds the images' memory for the buffers' lifetime.
+    _pool: RawPool,
+    images: Vec<wl_buffer::WlBuffer>,
+    /// Empty: circles take no input.
+    no_input: Region,
+    slots: Vec<Slot>,
+    fade_timer: bool,
 }
 
 /// User data for objects whose events (if any) we ignore.
@@ -139,6 +199,7 @@ impl<I: Proxy> Dispatch2<I, App> for Noop {
     fn event(&self, _: &mut App, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<App>) {}
 }
 
+#[derive(Clone, Copy)]
 struct Committed {
     frame: Frame,
     committed_us: u64,
@@ -151,6 +212,24 @@ struct App {
     output: OutputState,
     dmabuf: DmabufState,
     presentation: PresentationTimeState,
+    shm: Shm,
+    circles: Option<CircleLayer>,
+    seat: SeatState,
+    touch: Option<wl_touch::WlTouch>,
+    touches: Touches,
+    /// A touch flush is queued as an idle callback.
+    touch_flush: bool,
+    /// When the first touch event of the queued flush was handled.
+    touch_event_us: Option<u64>,
+    /// Circle commits waiting for presentation feedback: (touch event, commit) times.
+    circle_flight: HashMap<ObjectId, (u64, u64)>,
+    /// Circle changes waiting for the next parent commit: since when, the first touch event
+    /// behind them, and whether the fallback timer is armed.
+    circles_dirty_since: Option<u64>,
+    circle_event_us: Option<u64>,
+    circle_timer: bool,
+    /// `ANNEX_CIRCLE_COMMIT=bare`: never wait for a video commit.
+    circle_bare: bool,
     window: Window,
     _inhibitor: Option<ZwpIdleInhibitorV1>,
     /// The default dmabuf feedback's verdict, once received.
@@ -173,6 +252,16 @@ struct App {
     handle: LoopHandle<'static, App>,
     /// Commits waiting for their presentation feedback.
     in_flight: HashMap<ObjectId, Committed>,
+    /// Feedback of bare commits (circles) carrying the video frame current then: such a
+    /// commit is a new content update, so rtshell reports an earlier video commit not yet
+    /// presented as discarded although its buffer is still the one shown. A frame counts as
+    /// shown at the first presentation of any commit carrying it, and as a skip only when its
+    /// last carrier is discarded unshown.
+    carried: HashMap<ObjectId, Committed>,
+    /// The video frame on the surface now (attached by the last video commit).
+    current: Option<Committed>,
+    /// The newest frame counted as shown.
+    shown_frame: Option<u32>,
     /// (vblank sequence, PC capture time) of the last frame shown.
     last_shown: Option<(u64, u64)>,
     stats: DisplayStats,
@@ -189,6 +278,7 @@ impl Display {
         shared: Arc<Shared>,
         trace: Option<&Path>,
         policy: Option<Box<dyn Present>>,
+        circles: bool,
     ) -> Result<(Self, DisplayTx)> {
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("Wayland: {e} (is rtshell running? WAYLAND_DISPLAY?)"))?;
@@ -212,6 +302,7 @@ impl Display {
         }
         dmabuf.get_default_feedback(&qh)?;
         let presentation = PresentationTimeState::bind(&globals, &qh);
+        let shm = Shm::bind(&globals, &qh)?;
 
         let surface = compositor.create_surface(&qh);
         let window = xdg.create_window(surface, WindowDecorations::None, &qh);
@@ -219,6 +310,11 @@ impl Display {
         window.set_app_id("annex");
         window.set_fullscreen(None);
         window.commit();
+        let circles = if circles {
+            Some(CircleLayer::new(&compositor, &globals, &shm, &qh)?)
+        } else {
+            None
+        };
         let inhibitor = match globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, Noop) {
             Ok(m) => Some(m.create_inhibitor(window.wl_surface(), &qh, Noop)),
             Err(e) => {
@@ -252,6 +348,18 @@ impl Display {
             output: OutputState::new(&globals, &qh),
             dmabuf,
             presentation,
+            shm,
+            circles,
+            seat: SeatState::new(&globals, &qh),
+            touch: None,
+            touches: Touches::default(),
+            touch_flush: false,
+            touch_event_us: None,
+            circle_flight: HashMap::new(),
+            circles_dirty_since: None,
+            circle_event_us: None,
+            circle_timer: false,
+            circle_bare: std::env::var("ANNEX_CIRCLE_COMMIT").is_ok_and(|v| v == "bare"),
             window,
             _inhibitor: inhibitor,
             feedback: None,
@@ -267,6 +375,9 @@ impl Display {
             timer_gen: 0,
             handle: event_loop.handle(),
             in_flight: HashMap::new(),
+            carried: HashMap::new(),
+            current: None,
+            shown_frame: None,
             last_shown: None,
             stats: DisplayStats::default(),
             trace,
@@ -467,6 +578,10 @@ impl App {
         self.in_flight
             .retain(|_, c| now.saturating_sub(c.committed_us) < 1_000_000);
         self.stats.lost_feedback += (before - self.in_flight.len()) as u64;
+        self.circle_flight
+            .retain(|_, c| now.saturating_sub(c.1) < 1_000_000);
+        self.carried
+            .retain(|_, c| now.saturating_sub(c.committed_us) < 1_000_000);
     }
 
     /// Commit the mailbox's frame, if any and if the window can take it.
@@ -487,21 +602,157 @@ impl App {
         let surface = self.window.wl_surface().clone();
         surface.attach(Some(&self.buffers[f.buffer]), 0, 0);
         surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-        let committed_us = now_us();
+        let c = Committed {
+            frame: f,
+            committed_us: now_us(),
+            planned,
+        };
+        self.current = Some(c);
+        let circles = self.circles_dirty_since.take().is_some();
+        let circle_event = self.circle_event_us.take();
         match self.presentation.feedback(&surface, &self.qh) {
             Ok(fb) => {
-                self.in_flight.insert(
-                    fb.id(),
-                    Committed {
-                        frame: f,
-                        committed_us,
-                        planned,
-                    },
-                );
+                self.in_flight.insert(fb.id(), c);
+                if let (true, Some(ev)) = (circles, circle_event) {
+                    self.circle_flight.insert(fb.id(), (ev, c.committed_us));
+                }
             }
             Err(e) => warn!("presentation feedback: {e}"),
         }
         surface.commit();
+    }
+
+    /// Bring the circles in line with the touches (and the fades with the clock); the change
+    /// rides on the next video commit, or gets a bare parent commit (see the module docs).
+    fn update_circles(&mut self, event_us: Option<u64>) {
+        if !self.configured {
+            return;
+        }
+        let Some(layer) = self.circles.as_mut() else {
+            return;
+        };
+        let now = now_us();
+        let active: Vec<(u8, (f64, f64))> = self.touches.active().collect();
+        if layer.update(&active, now, self.window.wl_surface(), &self.qh) {
+            if self.circles_dirty_since.is_none() {
+                self.circles_dirty_since = Some(now);
+                self.circle_event_us = event_us;
+            }
+            let video_recent = !self.circle_bare
+                && self
+                    .current
+                    .is_some_and(|c| now.saturating_sub(c.committed_us) < VIDEO_RECENT_US);
+            if !video_recent {
+                self.commit_circles();
+            } else if !self.circle_timer {
+                self.arm_circle_timer(CIRCLE_WAIT);
+            }
+        }
+        let layer = self.circles.as_mut().expect("checked above");
+        let fading = layer
+            .slots
+            .iter()
+            .any(|s| s.contact.is_some() && s.lifted_us.is_some());
+        if fading && !layer.fade_timer {
+            layer.fade_timer = true;
+            let r = self.handle.insert_source(
+                Timer::from_duration(Duration::from_millis(16)),
+                |_, _, app: &mut App| {
+                    app.update_circles(None);
+                    let layer = app.circles.as_mut().expect("timer only with circles");
+                    if layer
+                        .slots
+                        .iter()
+                        .any(|s| s.contact.is_some() && s.lifted_us.is_some())
+                    {
+                        TimeoutAction::ToDuration(Duration::from_millis(16))
+                    } else {
+                        layer.fade_timer = false;
+                        TimeoutAction::Drop
+                    }
+                },
+            );
+            if let Err(e) = r {
+                warn!("circle timer: {e}");
+                layer.fade_timer = false;
+            }
+        }
+    }
+
+    /// Fallback for circle changes waiting on a video commit that doesn't come.
+    fn arm_circle_timer(&mut self, after: Duration) {
+        self.circle_timer = true;
+        let r = self
+            .handle
+            .insert_source(Timer::from_duration(after), |_, _, app: &mut App| {
+                app.circle_timer = false;
+                if let Some(since) = app.circles_dirty_since {
+                    let waited = Duration::from_micros(now_us().saturating_sub(since));
+                    if waited + Duration::from_millis(1) >= CIRCLE_WAIT {
+                        app.commit_circles();
+                    } else {
+                        app.arm_circle_timer(CIRCLE_WAIT - waited);
+                    }
+                }
+                TimeoutAction::Drop
+            });
+        if let Err(e) = r {
+            warn!("circle timer: {e}");
+            self.circle_timer = false;
+            self.commit_circles();
+        }
+    }
+
+    /// A bare parent commit for waiting circle changes (no buffer: the video stays). It is a
+    /// new content update, so it carries the current video frame's accounting (`carried`).
+    fn commit_circles(&mut self) {
+        if self.circles_dirty_since.take().is_none() {
+            return;
+        }
+        let event_us = self.circle_event_us.take();
+        let surface = self.window.wl_surface().clone();
+        let carry = self
+            .current
+            .filter(|c| self.shown_frame.is_none_or(|s| s < c.frame.frame));
+        if event_us.is_some() || carry.is_some() {
+            match self.presentation.feedback(&surface, &self.qh) {
+                Ok(fb) => {
+                    if let Some(ev) = event_us {
+                        self.circle_flight.insert(fb.id(), (ev, now_us()));
+                    }
+                    if let Some(c) = carry {
+                        self.carried.insert(fb.id(), c);
+                    }
+                }
+                Err(e) => warn!("presentation feedback: {e}"),
+            }
+        }
+        surface.commit();
+    }
+
+    /// Send the touch frame(s) collected in this dispatch, from an idle callback.
+    fn queue_touch_flush(&mut self) {
+        if self.touch_flush || !self.touches.has_pending() {
+            return;
+        }
+        self.touch_flush = true;
+        self.touch_event_us = Some(now_us());
+        self.handle.insert_idle(|app: &mut App| {
+            app.touch_flush = false;
+            let event_us = app.touch_event_us.take();
+            let frames = app.touches.take_frames();
+            if let Some(control) = app.shared.control.get() {
+                for contacts in frames {
+                    app.stats.touch_frames += 1;
+                    debug!(?contacts, "touch");
+                    control.send(Message::Touch {
+                        t_us: now_us(),
+                        contacts,
+                    });
+                }
+            }
+            app.update_circles(event_us);
+        });
     }
 
     fn trace(
@@ -530,6 +781,131 @@ impl App {
             opt(shown.map(|s| s.1)),
             planned.map_or(String::new(), |p| p.to_string()),
         );
+    }
+}
+
+impl CircleLayer {
+    fn new(
+        compositor: &CompositorState,
+        globals: &smithay_client_toolkit::reexports::client::globals::GlobalList,
+        shm: &Shm,
+        qh: &QueueHandle<App>,
+    ) -> Result<Self> {
+        let sub = SubcompositorState::bind(compositor.wl_compositor().clone(), globals, qh)?;
+        let bytes = circles::images();
+        let mut pool = RawPool::new(bytes.len(), shm)?;
+        pool.mmap().copy_from_slice(&bytes);
+        let images = (0..circles::FRAMES)
+            .map(|k| {
+                pool.create_buffer(
+                    (k * circles::IMAGE_BYTES) as i32,
+                    circles::SIZE,
+                    circles::SIZE,
+                    circles::SIZE * 4,
+                    wl_shm::Format::Argb8888,
+                    Noop,
+                    qh,
+                )
+            })
+            .collect();
+        Ok(Self {
+            sub,
+            _pool: pool,
+            images,
+            no_input: Region::new(compositor)?,
+            slots: Vec::new(),
+            fade_timer: false,
+        })
+    }
+
+    /// Returns whether anything changed (the parent needs a commit).
+    fn update(
+        &mut self,
+        active: &[(u8, (f64, f64))],
+        now: u64,
+        parent: &wl_surface::WlSurface,
+        qh: &QueueHandle<App>,
+    ) -> bool {
+        // Contacts gone: their circles start fading.
+        for s in &mut self.slots {
+            if let Some(id) = s.contact
+                && s.lifted_us.is_none()
+                && !active.iter().any(|a| a.0 == id)
+            {
+                s.lifted_us = Some(now);
+            }
+        }
+        let half = circles::SIZE / 2;
+        let mut changed = false;
+        for &(id, (x, y)) in active {
+            let i = match self
+                .slots
+                .iter()
+                .position(|s| s.contact == Some(id) && s.lifted_us.is_none())
+            {
+                Some(i) => i,
+                None => {
+                    let i = match self.slots.iter().position(|s| s.contact.is_none()) {
+                        Some(i) => i,
+                        None => {
+                            let (sub, surface) = self.sub.create_subsurface(parent.clone(), qh);
+                            sub.set_sync();
+                            surface.set_input_region(Some(self.no_input.wl_region()));
+                            self.slots.push(Slot {
+                                sub,
+                                surface,
+                                contact: None,
+                                at: None,
+                                lifted_us: None,
+                                shown: None,
+                            });
+                            self.slots.len() - 1
+                        }
+                    };
+                    let s = &mut self.slots[i];
+                    s.contact = Some(id);
+                    s.lifted_us = None;
+                    i
+                }
+            };
+            let s = &mut self.slots[i];
+            let at = (x.round() as i32 - half, y.round() as i32 - half);
+            if s.at != Some(at) {
+                s.sub.set_position(at.0, at.1);
+                s.at = Some(at);
+                changed = true;
+            }
+        }
+        for s in &mut self.slots {
+            if s.contact.is_none() {
+                continue;
+            }
+            let img = circles::image(s.lifted_us.map(|t| now.saturating_sub(t)));
+            if img == s.shown {
+                continue;
+            }
+            match img {
+                Some(k) => {
+                    s.surface.attach(Some(&self.images[k]), 0, 0);
+                    s.surface.damage_buffer(0, 0, circles::SIZE, circles::SIZE);
+                }
+                None => {
+                    s.surface.attach(None, 0, 0);
+                    s.contact = None;
+                    s.lifted_us = None;
+                }
+            }
+            s.surface.commit();
+            s.shown = img;
+            changed = true;
+        }
+        changed
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
     }
 }
 
@@ -616,10 +992,24 @@ impl PresentationTimeHandler for App {
         seq: u64,
         _: WEnum<wp_presentation_feedback::Kind>,
     ) {
-        let Some(c) = self.in_flight.remove(&feedback.id()) else {
+        let t = time.tv_sec * 1_000_000 + u64::from(time.tv_nsec) / 1000;
+        if let Some((ev, commit)) = self.circle_flight.remove(&feedback.id()) {
+            self.stats.circle_shown_us.push(t.saturating_sub(ev) as u32);
+            self.stats
+                .circle_commit_us
+                .push(t.saturating_sub(commit) as u32);
+        }
+        let Some(c) = self
+            .in_flight
+            .remove(&feedback.id())
+            .or_else(|| self.carried.remove(&feedback.id()))
+        else {
             return;
         };
-        let t = time.tv_sec * 1_000_000 + u64::from(time.tv_nsec) / 1000;
+        if self.shown_frame.is_some_and(|s| s >= c.frame.frame) {
+            return; // counted with an earlier carrier
+        }
+        self.shown_frame = Some(c.frame.frame);
         let s = &mut self.stats;
         s.shown += 1;
         s.refresh_ns = refresh;
@@ -662,7 +1052,21 @@ impl PresentationTimeHandler for App {
         feedback: &wp_presentation_feedback::WpPresentationFeedback,
         _: &wl_surface::WlSurface,
     ) {
-        if let Some(c) = self.in_flight.remove(&feedback.id()) {
+        self.circle_flight.remove(&feedback.id());
+        let Some(c) = self
+            .in_flight
+            .remove(&feedback.id())
+            .or_else(|| self.carried.remove(&feedback.id()))
+        else {
+            return;
+        };
+        let f = c.frame.frame;
+        let carried_on = self
+            .in_flight
+            .values()
+            .chain(self.carried.values())
+            .any(|o| o.frame.frame == f);
+        if !carried_on && self.shown_frame.is_none_or(|s| s < f) {
             self.stats.discarded += 1;
             self.trace(&c.frame, Some(c.committed_us), None, c.planned, "discarded");
         }
@@ -743,6 +1147,7 @@ impl WindowHandler for App {
                 configure.is_fullscreen()
             );
             self.size = size;
+            self.touches.set_size(f64::from(size.0), f64::from(size.1));
         }
         if !self.configured {
             self.configured = true;
@@ -759,8 +1164,122 @@ impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_registry!(App);
 smithay_client_toolkit::delegate_dispatch2!(App);
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Touch && self.touch.is_none() {
+            match self.seat.get_touch(qh, &seat) {
+                Ok(t) => {
+                    info!("touch: bound wl_touch");
+                    self.touch = Some(t);
+                }
+                Err(e) => warn!("touch: {e}"),
+            }
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Touch
+            && let Some(t) = self.touch.take()
+        {
+            self.touches.cancel();
+            self.queue_touch_flush();
+            t.release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl TouchHandler for App {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        surface: wl_surface::WlSurface,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        // Positions are local to the surface touched: only the video surface counts (the
+        // touch circles take no input).
+        if &surface != self.window.wl_surface() {
+            return;
+        }
+        self.touches.down(id, position);
+        self.queue_touch_flush();
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        _: u32,
+        id: i32,
+    ) {
+        self.touches.up(id);
+        self.queue_touch_flush();
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        id: i32,
+        position: (f64, f64),
+    ) {
+        self.touches.motion(id, position);
+        self.queue_touch_flush();
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: i32,
+        _: f64,
+    ) {
+    }
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        self.touches.cancel();
+        self.queue_touch_flush();
+    }
+}

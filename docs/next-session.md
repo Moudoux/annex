@@ -18,6 +18,99 @@ desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
 
+**Handoff 2026-12-12: M3 step 3 (touch + circles, edge mask).** State: steps 0-2 committed (`82b487b`, not
+pushed, tree clean). The Surface app decodes and shows the stream with the callback mailbox (numbers under
+"M3 step 2: display"). Step 3 per PLAN 7.3 and 4.5.2:
+- **Edge mask first, in a surface-rt session** (`~/Desktop/surface-rt/shell`, tracker DESKTOP-SHELL.md; not
+  coded yet, checked 2026-12-12): while app_id `annex` is in front, only the bottom edge stays rtshell's
+  (release = Home, hold = Overview); top/left/right edge touches go to the client. Check there that a
+  bottom-zone touch that locks sideways is replayed to the app, not swallowed, and that edge taps are replayed.
+  The rtshell build runs as `~/rtshell/rtshell-annex` behind the one-shot wrapper `~/rtshell/rtshell`.
+- **Edge mask: done 2026-12-12** (surface-rt DESKTOP-SHELL.md "annex support" item 4; deployed as
+  `~/rtshell/rtshell-annex`, old build `rtshell-annex.prev`). rtshell `[input] edge_bottom_only = ["annex"]` (its
+  default). Checked by input script with `foot --app-id=annex` + `WAYLAND_DEBUG=1` (`scratch/m3/touch/*.script`):
+  top/left/right taps and swipes reach the app; bottom tap = down + up together at lift (**annex must handle a
+  contact that goes down and up within one `wl_touch.frame`**); bottom touch turning sideways = down at its start,
+  then motion from the release point (a jump < 10 px); bottom hold = down after 250 ms; bottom swipe up = Home.
+  Trap: foot raises rtshell's on-screen keyboard (bottom 310 px takes the touches); the script command `osk` hides it.
+- **annex touch: done 2026-12-12** (uncommitted). `touch.rs` (pure, 6 tests): wl ids -> smallest free `u8` id,
+  motions merged per frame (a down keeps its phase and takes the newer position), positions normalised to the
+  configured surface, a frame never carries one id twice (down+up or down+cancel in one `wl_touch.frame` -> two
+  messages, down first), `wl_touch.cancel` -> `Phase::Cancel` for every active contact. `display.rs`: sctk seat +
+  wl_touch (only downs on the video surface count); sctk delivers a frame inside one dispatch without a frame
+  callback, so a calloop idle callback sends it right after; `Shared.control` (`OnceLock<Control>`, set after
+  connect) carries it, touches before the session are dropped. annexd: `debug!(?contacts, "touch injected")` per
+  libei frame (`ANNEX_LOG=info,annexd::input=debug`). Device run (`just daemon`, KWin; rtshell input script
+  `scratch/m3/touch/annex.script`, logs `annex-step2.log`, `annexd.log` there): **125 frames sent, 125 injected**:
+  centre tap, drag (one motion per 16 ms step), two fingers (ids 0/1), edge taps top/left/right, bottom tap as
+  two messages, right/top/left swipes to the PC, bottom sideways (down lands at the release point 612,758: the
+  replayed down and the motion share a frame, so no 10 px jump), bottom hold (250 ms late), bottom swipe up = Home
+  (nothing sent). Wall clocks (not synced closely: ~122 ms apart) give send->inject spread p50 +0.4, p90 +1.5,
+  max +4.9 ms over the minimum; the absolute number needs step 4 (Pong offset). Not checked visually on the PC.
+- **Touch circles: done 2026-12-12** (uncommitted). `circles.rs` (pure, 2 tests): 16 premultiplied ARGB 80x80
+  images drawn once (0 = steady disc r 28 px, white fill 30 %, grey ring 55 %; 1-15 = fade + shrink to 60 % over
+  250 ms, ease-out), 400 KB in one `RawPool`, buffers shared by all circles. `display.rs`: one subsurface per
+  contact from a reused pool (sync mode, empty input region), reconciled with `Touches` in the touch idle
+  callback, then a **bare parent commit** (subsurface positions apply only on a parent commit; no buffer
+  attached, so the video is untouched; the mailbox's commit->shown stayed 30.6 ms p50). A 16 ms calloop timer
+  steps fades. `--no-circles` (debug) turns them off. Device (`scratch/m3/touch/circles.script`, logs
+  `annex-circles.log`, `circles-rtshell.log`, crops `circles-crops.png`): rtshell's log stayed `video elements=1
+  on_plane=1` through drags and two fingers (screenshots: elements=2/3 = video + circles; the screenshot can't
+  read YU12, so circles show over black: centre 77 = 30 % white, ring 42, centred on the touch points; the fading
+  one smaller and darker). Not yet measured: circle latency, video stats while dragging, CPU (step 4).
+- **Step 4 measurements (2026-12-12 ~10:00, 52/80, real KWin capture + ffplay testsrc2 on `Virtual-annex`)**.
+  Runs: `scratch/m3/touch/series.sh 1` = interleaved 60 s motion runs (no circles / bare circle commits / circles
+  folded into video commits, x2), each with 44 s of one-finger drags (rtshell input script `drag.script`, 2 s per
+  drag, from 10 s); traces/logs `scratch/m3/display/s1-*`, annexd logs `scratch/m3/touch/s1-*-annexd.log`;
+  `latency.py ANNEXD_LOG ANNEX_LOG` (annexd logs `t_us`/`recv_us`/`inject_us` per frame, annex logs `clock offset`).
+  - **Touch -> injection: p50 0.3-2.5 ms, p99 2.8-5.4 ms, max 8.4-16.3 ms** (4 runs, 2794 frames each; gate
+    < 10 ms: **passes**). annexd's part (received -> injected) 0.02 ms p50; the rest is Wi-Fi + TCP. Error: the
+    offset (fastest Ping/Pong, median over the run; per-report spread up to 3.8 ms, so about +-2 ms). Measured from
+    annex's handling of the wl_touch event, so rtshell's own input path is not included.
+  - **Circle: touch event -> circle on screen p50 30.5 ms (bare commit) / 46 ms (folded)**, flat (p99 +1 ms).
+    "Next vblank" fails as defined: with video running rtshell always has a flip pending, so any commit shows two
+    vblanks later (the video's commit->shown is the same 30.6 ms); folding waits for the next callback (+1 vblank).
+    Still well before the PC's own reaction (injection ~2 ms + KWin + capture->shown ~48 ms).
+  - **Video while dragging (events = skips + repeats per 10 s; drag windows 10-50 s; pre-touch window 0-10 s)**:
+
+    | run | pre-touch | dragging | capture->shown p50 / p99 |
+    |---|---|---|---|
+    | no circles 1 / 2 | 1 / 5 | **5.5 / 2.0** | 48.3/64.7, 49.2/49.8 |
+    | bare circles 1 / 2 | 12 / 5 | **33.0 / 24.0** | 48.4/144 (an outage), 49.9/66.8 |
+    | folded circles 1 / 2 | 20 / 5 | **28.2 / 16.5** | 49.4/79.8, 50.9/67.6 |
+    | no touch (`touch-base-nodrag`) | 3 | 4.5 | 42.7/60.5 |
+
+    **Touch itself doesn't hurt the video; the circles do (5-10x more events while dragging).** Today's
+    no-touch baseline (4.5) is also worse than step 2's 10-min 0.02 (other conditions; not investigated).
+    What is known: capture on the PC stays perfectly regular (no gaps); rtshell renders 60.0 fps (avg 2.1 ms,
+    max ~11 ms, 0 empty) but gets only 112-119 new video commits per 2 s while circles show; annex's events are
+    "replaced" frames (two decoded frames between two callbacks) after late, bunched arrivals: decoded gaps < 8 ms
+    47 per 38 s while dragging vs 2 per 9 s before; capture->ready p99 26 -> 32-36 ms, ready->decoded p99 17 ->
+    23 ms with circles; buffer waits 0. **CPU while dragging: rtshell 11-12 % -> 19.5-20 % of a core with
+    circles; annex main 4.2 -> 5.8 %; annex total ~18.5 -> ~20 %; system busy 40-55 %.** Mechanism not found
+    (CPU/memory contention on the Tegra while rtshell composites the primary each frame is the lead).
+  - Accounting fix found on the way: a bare parent commit is a new content update, so rtshell reports the
+    previous video commit as **discarded** although its buffer stays on screen (first circle runs showed ~50 %
+    "skips" with rtshell at 120/120 video commits). Now every bare commit carries the current frame (`carried`);
+    a frame counts as shown at its first presentation, as a skip only when its last carrier is discarded.
+  - Default now: circle changes ride on the next video commit (fallback bare commit after 20 ms, or at once when no
+    video for 40 ms); `ANNEX_CIRCLE_COMMIT=bare` (debug) commits at once. The data don't clearly favour either.
+- **annex side** (`crates/annex/src/display.rs`): wl_seat + wl_touch through sctk (seat works without the
+  xkbcommon feature; no keyboard needed), collect a `wl_touch.frame` into `Vec<Contact>` normalised to the
+  1366x768 surface, send `Message::Touch { t_us, contacts }` on the control channel from `net/` (as
+  annex-view does, `crates/annex-view/src/main.rs` ~383/434); handle `wl_touch.cancel` as `Phase::Cancel`.
+- **Circles**: ARGB SHM subsurfaces (one small buffer per contact, drawn once and reused, 250 ms fade by
+  alpha), placed above the video; rtshell composites them on the primary over the underlay. Small buffers, so
+  no conflict with "no CPU pixel copies" (that rule is about video frames). Commit circle changes with the
+  next mailbox commit or on their own (synced/desync subsurface: decide by measuring); check the rtshell log
+  still says `video elements=1 on_plane=1` while touching.
+- **Measure** (PLAN 7.3 gates): touch -> injection p50 < 10 ms (annexd logs `t_us` mapped through the Pong clock
+  offset against its injection time; `input.rs` ~322), circle in the next vblank (presentation feedback), video
+  unaffected while touching (skips/repeats and capture->shown as in step 2, run with `scratch/m3/display/run.sh`
+  plus a scripted touch; rtshell's input scripts as in `ui.sh`), annex/rtshell CPU while dragging.
+- Not fixed from step 2, lower priority: stale first frame (up to ~2 s) on return from Home; rtshell stalls
+  1-3 s about every 10 min in every presentation mode (a surface-rt issue, unexplained).
+
 1. ~~Finish M1 at the desk~~ done 2026-12-11 (numbers under "M1").
 2. ~~M2~~ done 2026-12-11 (under "M2"), committed (`1d393ef`). Needs the arch-config changes
    applied by the user before a device on the LAN can connect (nftables TCP 47801; OpenSnitch is inactive on the

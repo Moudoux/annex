@@ -292,7 +292,9 @@ async fn stream_video(
                             debug!("nack dropped: sender busy");
                         }
                     }
-                    Some(Message::Touch { contacts, .. }) => shared.input.touch(contacts),
+                    Some(Message::Touch { t_us, contacts }) => {
+                        shared.input.touch(t_us, now_us(), contacts)
+                    }
                     Some(Message::Bye { reason }) => {
                         debug!(?reason, "viewer said bye");
                         return Ok(());

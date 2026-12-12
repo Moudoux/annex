@@ -310,7 +310,8 @@ PC (annexd)                                          Surface (annex)
    start in the bottom 16 px of the PC monitor don't reach the PC (taps do: rtshell replays edge
    taps). rtshell: an edge mask for app_id `annex` (surface-rt session); check there that a
    bottom-zone touch that locks sideways is replayed to the app, not swallowed. Needed by M3
-   step 3 (touch).
+   step 3 (touch). **Done 2026-12-12**: rtshell config `[input] edge_bottom_only = ["annex"]` (its default), checked
+   on the device (next-session "M3 step 3").
 3. Optional: `wp_presentation` feedback for latency measurement, if rtshell lacks it.
 4. Direct scanout of a fullscreen buffer whose `wl_surface.set_buffer_transform` matches
    the output's rotation (see 4.6), so a portrait annex stays in direct scanout. **Required**:

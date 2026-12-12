@@ -9,7 +9,8 @@
 //!   `--headless`: no window (step 1). Debug: `--fifo` / `--scheduler`: a timer-driven policy
 //!   ([`fifo`], or the adaptive playout delay [`pacing`]) instead of the mailbox; env
 //!   `ANNEX_MARGIN_MS` (how long before its vblank they commit), `ANNEX_PLAYOUT_MS` (with
-//!   `--scheduler`: a fixed playout delay D). `--verify DIR`: see [`verify`].
+//!   `--scheduler`: a fixed playout delay D). `--no-circles`: no touch circles. `--verify DIR`:
+//!   see [`verify`].
 //! - `annex --bench-crypto [DATAGRAMS]`: cost of the Noise transport on this CPU (step 0).
 //! - `annex --replay TRACE [--playout-ms D] [--margin-ms M]`: the playout scheduler on a
 //!   recorded trace, offline ([`replay`]).
@@ -20,6 +21,7 @@
 //! Key store: `~/.local/state/annex/` (`ANNEX_STATE_DIR` to act as a new device).
 
 mod bench;
+mod circles;
 mod clock;
 mod decode;
 mod display;
@@ -28,11 +30,12 @@ mod net;
 mod pacing;
 mod replay;
 mod stats;
+mod touch;
 mod verify;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use annex_keys::Store;
@@ -67,6 +70,8 @@ pub struct Shared {
     pub held: Mutex<u32>,
     /// Signalled when the display lets go of a buffer.
     pub released: Condvar,
+    /// The control channel once connected (the window sends touch frames on it).
+    pub control: OnceLock<net::Control>,
 }
 
 impl Shared {
@@ -85,11 +90,12 @@ struct Args {
     verify: Option<PathBuf>,
     trace: Option<PathBuf>,
     headless: bool,
+    no_circles: bool,
     scheduler: bool,
     fifo: bool,
 }
 
-const USAGE: &str = "usage: annex [--seconds N] [--trace FILE] [--headless | --fifo | --scheduler] [--verify DIR] | \
+const USAGE: &str = "usage: annex [--seconds N] [--trace FILE] [--headless | --fifo | --scheduler] [--no-circles] [--verify DIR] | \
                      annex --bench-crypto [DATAGRAMS] | \
                      annex --replay TRACE [--margin-ms M] [--depth N] [--trim-s S] | \
                      annex --replay TRACE --scheduler [--margin-ms M] [--playout-ms D] [--budget N] \
@@ -101,6 +107,7 @@ fn parse_args() -> Result<Args> {
         verify: None,
         trace: None,
         headless: false,
+        no_circles: false,
         scheduler: false,
         fifo: false,
     };
@@ -113,6 +120,7 @@ fn parse_args() -> Result<Args> {
             "--verify" => args.verify = Some(it.next().ok_or("--verify needs a directory")?.into()),
             "--trace" => args.trace = Some(it.next().ok_or("--trace needs a file")?.into()),
             "--headless" => args.headless = true,
+            "--no-circles" => args.no_circles = true,
             "--scheduler" => args.scheduler = true,
             "--fifo" => args.fifo = true,
             "--replay" => {
@@ -214,7 +222,12 @@ fn run() -> Result<()> {
         } else {
             None
         };
-        Some(Display::new(shared.clone(), args.trace.as_deref(), policy)?)
+        Some(Display::new(
+            shared.clone(),
+            args.trace.as_deref(),
+            policy,
+            !args.no_circles,
+        )?)
     };
     let store = Store::open("annex").map_err(|e| format!("key store: {e}"))?;
     let keys = store
@@ -222,6 +235,7 @@ fn run() -> Result<()> {
         .map_err(|e| format!("static key in {}: {e}", store.dir().display()))?;
     let s = net::connect(&store, &keys)?;
     let control = s.control.clone();
+    let _ = shared.control.set(control.clone());
     let (mut tcp, mut frames, mut opener) = s.reader;
     let tcp_probe = tcp.try_clone()?;
     let tcp_stats = tcp.try_clone()?;
@@ -365,9 +379,9 @@ impl Reporter {
         };
         let mut d = std::mem::take(&mut *shared.dec.lock().unwrap());
         let (r, lr, n, ln) = (c.reasm, self.last.reasm, c.nack, self.last.nack);
-        let (rtt, last_rtt) = {
+        let (rtt, last_rtt, offset) = {
             let k = shared.clock.lock().unwrap();
-            (k.rtt(), k.last_rtt())
+            (k.rtt(), k.last_rtt(), k.offset())
         };
         info!(
             "{:.1} fps decoded ({} delivered); frames lost {} skipped {} (decoder {}, queue full {}) keyframes {} \
@@ -389,7 +403,7 @@ impl Reporter {
         );
         info!(
             "nacks {}: datagrams missing {} retried {} recovered {} abandoned {} (outages {}); bursts {}; frames repaired {}; \
-             rtt median {} last {} ms; longest datagram gap {} ms, gaps > 50 ms {}",
+             rtt median {} last {} ms; clock offset {} us; longest datagram gap {} ms, gaps > 50 ms {}",
             c.nacks_sent - self.last.nacks_sent,
             n.missing - ln.missing,
             n.retries - ln.retries,
@@ -400,6 +414,7 @@ impl Reporter {
             r.repaired - lr.repaired,
             rtt.map_or("?".into(), |v| ms(v as u32)),
             last_rtt.map_or("?".into(), |v| ms(v as u32)),
+            offset.map_or("?".into(), |v| v.to_string()),
             ms(c.max_gap_us as u32),
             c.stalls - self.last.stalls,
         );
@@ -440,6 +455,25 @@ impl Reporter {
                 v.lost_feedback,
                 v.held_back,
             );
+            if v.touch_frames > 0 || !v.circle_commit_us.is_empty() {
+                let next = v
+                    .circle_commit_us
+                    .iter()
+                    .filter(|&&t| t <= v.refresh_ns / 1000 + 500)
+                    .count();
+                info!(
+                    "touch: frames sent {}; circle event->shown p50 {} p99 {} max {}; commit->shown p50 {} \
+                     p99 {} max {}; in the next vblank {next}/{}",
+                    v.touch_frames,
+                    ms(pct(&mut v.circle_shown_us, 50)),
+                    ms(pct(&mut v.circle_shown_us, 99)),
+                    ms(pct(&mut v.circle_shown_us, 100)),
+                    ms(pct(&mut v.circle_commit_us, 50)),
+                    ms(pct(&mut v.circle_commit_us, 99)),
+                    ms(pct(&mut v.circle_commit_us, 100)),
+                    v.circle_commit_us.len(),
+                );
+            }
             if !v.policy.is_empty() {
                 info!("{}", v.policy);
             }

@@ -25,7 +25,7 @@ Cargo workspace (PLAN.md section 5):
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
 - `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
-  window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `fifo.rs` / `pacing.rs` (timer-driven
+  window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images and fade timing; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
   presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
   trace, runs on the PC), `stats.rs`.
 
@@ -48,7 +48,8 @@ Cargo workspace (PLAN.md section 5):
   Over SSH the window needs `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1`;
   `scratch/m3/display/run.sh clip|motion SECS NAME [args]` runs it with a trace and fetches rtshell's log
   (`analyze.py` summarises a trace; `ui.sh NAME` adds Control Center and Home and back through rtshell's input
-  scripts). annex debug: `--headless`, `--fifo`, `--scheduler`, `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`; the default
+  scripts). annex debug: `--headless`, `--fifo`, `--scheduler`, `--no-circles`, `ANNEX_PLAYOUT_MS`, `ANNEX_MARGIN_MS`,
+`ANNEX_CIRCLE_COMMIT=bare`; the default
   presentation is the mailbox (PLAN 4.4).
 
 ## Invariants (never break these)

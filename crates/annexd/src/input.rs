@@ -32,7 +32,8 @@ const TOKEN: &str = "remote-desktop-token";
 
 enum Cmd {
     SessionStart,
-    Touch(Vec<Contact>),
+    /// Viewer clock `t_us`, our receive time, the contacts.
+    Touch(u64, u64, Vec<Contact>),
     SessionEnd,
 }
 
@@ -61,8 +62,10 @@ impl Input {
         let _ = self.tx.send(Cmd::SessionStart);
     }
 
-    pub fn touch(&self, contacts: Vec<Contact>) {
-        let _ = self.tx.send(Cmd::Touch(contacts));
+    /// A touch frame: `t_us` on the viewer's clock, `recv_us` (ours) when it arrived; the
+    /// debug log line per injection carries both (M3 step 4: touch -> injection latency).
+    pub fn touch(&self, t_us: u64, recv_us: u64, contacts: Vec<Contact>) {
+        let _ = self.tx.send(Cmd::Touch(t_us, recv_us, contacts));
     }
 
     /// The viewer is gone: lift any finger still down.
@@ -221,7 +224,7 @@ impl Eis {
             })
     }
 
-    fn touch(&mut self, contacts: &[Contact]) {
+    fn touch(&mut self, t_us: u64, recv_us: u64, contacts: &[Contact]) {
         let Some((dev, x, y, w, h)) = self.target() else {
             debug!(
                 "touch dropped: no resumed touch device on {}",
@@ -275,6 +278,13 @@ impl Eis {
         }
         dev.device().frame(self.conn.serial(), now_us());
         self.flush();
+        debug!(
+            t_us,
+            recv_us,
+            inject_us = now_us(),
+            ?contacts,
+            "touch injected"
+        );
     }
 
     fn release_all(&mut self) {
@@ -319,9 +329,9 @@ async fn task(store: Store, mut rx: UnboundedReceiver<Cmd>) {
                     }
                 }
             }
-            Step::Cmd(Some(Cmd::Touch(c))) => {
+            Step::Cmd(Some(Cmd::Touch(t_us, recv_us, c))) => {
                 if let Some(e) = eis.as_mut() {
-                    e.touch(&c);
+                    e.touch(t_us, recv_us, &c);
                 }
             }
             Step::Cmd(Some(Cmd::SessionEnd)) => {
