@@ -1,5 +1,12 @@
 # Next session
 
+Updated 2026-12-12 ~18:30: **M4 step 4 committed (the commit "M4 step 4: PKGBUILDs ..."), pushed to the new
+public repo github.com/Moudoux/annex** (remote `origin`, HTTPS; history rewritten to the noreply author first, see the
+"M4 step 4" block). Both package pins (arch-config `arch/versions.yaml` `github.annex.commit`, surface-rt
+`build/repo/annex/PKGBUILD` `_commit`) = that commit; both packages build from GitHub. Next: the user applies
+`taskpod main.task -r annex` (PC) and runs install-annex.sh (Surface) after make-repo.sh; arch-config changes are
+uncommitted. Before that:
+
 Updated 2026-12-12 ~18:05: **the elastic FIFO is committed as the default, with 10 s / 1.5x (decided by the
 user over d5/a1)**. Next: M4 step 4 (PKGBUILDs). Before that:
 
@@ -71,6 +78,62 @@ with a broadcast beacon, touch from `annex-view` injected through the portal + l
 desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
+
+**M4 step 4: PKGBUILDs (2026-12-12 ~18:15; written and test-built; committed and pushed ~18:30, not installed).**
+- **GitHub (~18:30)**: the user made github.com/Moudoux/annex (public). Before the push all 14 earlier commits were
+  rewritten (git filter-repo mailmap) from the global gmail address to `Alex <14980525+Moudoux@users.noreply.github.com>`
+  (also set as this repo's `user.email`) and re-signed with Claude's signing key (they were signed with the user's key;
+  rewriting drops signatures); committer dates = author dates. A bundle of the old history is in
+  `scratch/pre-rewrite.bundle`. History scanned first: no keys, tokens or personal addresses in files or messages.
+  Since the repo is on GitHub, both packages fetch from it: arch-config's `github` template is unchanged (the `url=`
+  parameter below was reverted), the Surface PKGBUILD's source is `git+https://github.com/Moudoux/annex.git`.
+- **Licence**: `LICENSE` (MIT, "Copyright (c) 2026 Alex"; Cargo already said MIT) and `crates/annex/fonts/OFL.txt`
+  (see below). `annex.desktop` now has `Exec=/usr/bin/annex` (the package's path; dev runs over SSH don't use it).
+- **PC: `dist/arch/PKGBUILD`** (pkgname `annexd` 0.1.0-1; taskpod's layout, `_root=$startdir/../..`, the repo's
+  rust-toolchain.toml): `/usr/bin/annexd`, `/usr/lib/systemd/user/annexd.service`, the licence. depends glibc gcc-libs
+  ffmpeg pipewire nvidia-utils kwin xdg-desktop-portal-kde; makedepends cargo clang; `!lto`. `makepkg -f` here:
+  57 s, tests pass, NEEDED libavutil/libavcodec/libpipewire/libgcc_s/libc. makepkg output is gitignored.
+- **arch-config** (uncommitted, next to its earlier uncommitted annex firewall + OpenSnitch changes, which `-D`
+  shows as already applied): `kde.task` task `annex` (github annex ... `path=dist/arch pkg=annexd` +
+  `user-service annexd.service`); `versions.yaml` `github.annex` 0.1.0-1 + the step 4 commit. `taskpod main.task --check` valid; `-D -r annex` shows the build
+  and `systemctl --user enable --now annexd.service`. Note: `enable --now` starts annexd at once: stop any
+  `just daemon` first.
+- **Surface: surface-rt `build/repo/annex/PKGBUILD`** (pkgname `annex` 0.1.0-1, armv7h; source
+  `git+https://github.com/Moudoux/annex.git#commit=$_commit`; cross-build in `build()` with armv7-cc, `RUSTFLAGS=-C target-cpu=cortex-a9`,
+  makepkg's x86 CFLAGS/LDFLAGS unset; `llvm-strip` like rtshell): `/usr/bin/annex`,
+  `/usr/share/applications/annex.desktop`, `/usr/share/licenses/annex/{LICENSE,OFL.txt}`; license MIT +
+  OFL-1.1-no-RFN; depends glibc gcc-libs rtshell linux-surface-rt. `make-repo.sh` builds it. New `build/repo/install-annex.sh` (shellcheck/shfmt clean):
+  surface-repo-add, `pacman -Syu --needed annex`, `pacman -Qk`. REBUILD.md has an annex paragraph.
+  **Test build** (throwaway clone of this working tree in the scratchpad, `CARCH=armv7h makepkg -f -d`): 24 s,
+  2.43 MB binary (same size as a stripped `just surface` build), NEEDED libgcc_s/libm/libc; on the Surface its
+  `--bench-crypto`: open 33.8 us/datagram, 4.8 % of a core at 13.6 Mbit/s (as M3). Surface has rtshell 0.1.0-7,
+  linux-surface-rt 7.0.1-7; the hand-installed `~/.local/share/applications/annex.desktop` is still there.
+- **Left**: PC: `taskpod main.task -D` then `taskpod main.task -r
+  annex` (user, sudo) -> check `systemctl --user status annexd`, `pacman -Ql annexd`, a session from the Surface.
+  Surface: `build/repo/check-updates.sh` (SAFE), `make-repo.sh`, copy `surface/` + `install-annex.sh` to
+  `/tmp/pkgs/srt/` (REBUILD.md), user runs `sudo sh /tmp/pkgs/srt/install-annex.sh`, removes the hand-installed
+  .desktop, launches annex from Home. Commit arch-config and surface-rt changes is the user's call.
+
+**M4 step 4 handoff (2026-12-12 ~18:10).** PLAN 7 M4.4: PKGBUILDs. State: master at `ffa6549`
+(elastic FIFO default), clean apart from this block; no remote. What step 4 covers, from PLAN and earlier notes:
+- **Font licence: done 2026-12-12 (uncommitted)**: `crates/annex/fonts/OFL.txt` = the font's copyright line (from
+  NotoSans-Light's name table) + the standard OFL 1.1 text (identical to `/usr/share/doc/systemd/LICENSES/OFL-1.1.txt`;
+  noto-fonts' own `/usr/share/licenses/noto-fonts/LICENSE` turned out to be Apache 2.0, not the OFL). README updated.
+  Was: `crates/annex/fonts/README.md` says the full SIL OFL 1.1 text must ship with the
+  baked bitmaps and isn't added yet (`bake.py` already refers to `fonts/OFL.txt`). A local copy is on this PC in
+  `/usr/share/licenses/noto-fonts/LICENSE` (check it is the OFL 1.1 text for Noto Sans). The annex package
+  installs it under `/usr/share/licenses/annex/`.
+- **PC package (annexd + `dist/annexd.service`)** through arch-config (`~/Documents/Code/arch-config`, its
+  CLAUDE.md applies; taskpod tasks under `arch/`): build annexd, install `/usr/bin/annexd` and the user unit,
+  enabled at login (step 1 noted "arch-config `user-service annexd.service`"). `systemd-analyze --user verify` on
+  the unit only complained that `/usr/bin/annexd` didn't exist yet.
+- **Surface package (annex + `annex.desktop`)** in the `[surface]` repo (`~/Desktop/surface-rt`; its CLAUDE.md
+  applies; repo notes `notes/06-package-repo-and-login.md`; the rtshell PKGBUILD there is the pattern; cross-built
+  with `~/Desktop/surface-rt/build/shell/armv7-cc`). `annex.desktop` is now installed by hand in the user's
+  `~/.local/share/applications` on the Surface: the package puts it in `/usr/share/applications`, and the user
+  removes the manual copy. Installing on the Surface is root: a script the user runs.
+- **Source**: github.com/Moudoux/annex (public, decided 2026-12-12 ~18:30).
+- Ask before adding packaging dependencies; no sudo (give the user the commands).
 
 **Display events: the elastic FIFO (2026-12-12 ~17:55; built, measured; committed ~18:05 with 10 s / 1.5x).** Fixes invariant 1 on
 today's network; costs latency (open decision below).

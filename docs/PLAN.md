@@ -500,7 +500,11 @@ Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the u
    Found in that run: the display misses invariant 1 on that day's channel with no loss (mailbox edge pairs);
    **fixed 2026-12-12** with the elastic FIFO as the default presentation (4.4).
 4. PKGBUILDs (annexd + unit: arch-config; annex + `.desktop`: `[surface]`), after the font's full OFL
-   text is added; source `git+file://` until a GitHub repo is decided.
+   text is added; source github.com/Moudoux/annex (public, 2026-12-12).
+   **Written and test-built 2026-12-12** (next-session "M4 step 4"): `dist/arch/PKGBUILD` (annexd; arch-config task
+   `annex` in kde.task via the `github` template), surface-rt `build/repo/annex/PKGBUILD` (cross-built
+   from a pinned commit) + `install-annex.sh`; `LICENSE` (MIT) and `fonts/OFL.txt` added; both build from GitHub at the
+   step 4 commit. Installing is the user's (taskpod on the PC, install-annex.sh on the Surface).
 
 ## 8. Open questions
 

@@ -1,0 +1,46 @@
+# annexd, the PC side of annex: streams a KWin virtual monitor to the Surface RT. Built by arch-config's
+# `github` template at a pinned commit, or by hand from this directory with `makepkg -si`. The Surface app
+# (crates/annex) is packaged in the Surface's [surface] repo, not here.
+#
+# This lives in dist/arch/ rather than the project root because makepkg uses a src/ directory next to the
+# PKGBUILD as its build area: in the root, that would be a src/ in the workspace.
+
+pkgname=annexd
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Use a Surface RT as a wireless monitor: streams a KWin virtual output with NVENC"
+arch=(x86_64)
+license=(MIT)
+# Linked: FFmpeg (libavcodec, libavutil), PipeWire. At run time: NVENC (nvidia-utils), KWin's
+# zkde_screencast (the virtual monitor), the KDE portal's RemoteDesktop (touch through libei).
+depends=(glibc gcc-libs ffmpeg pipewire nvidia-utils kwin xdg-desktop-portal-kde)
+# clang: bindgen for the PipeWire and FFmpeg bindings
+makedepends=(cargo clang)
+# makepkg's LTO would compile C parts of the -sys crates to GCC LTO bytecode that Rust's linker can't read.
+options=(!lto)
+
+# The toolchain is the repo's rust-toolchain.toml (no RUSTUP_TOOLCHAIN here).
+_root="$startdir/../.."
+
+prepare() {
+  cd "$_root"
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release -p annexd
+}
+
+check() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen -p annex-proto -p annex-keys -p annexd
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/annexd" "$pkgdir/usr/bin/annexd"
+  install -Dm644 "$_root/dist/annexd.service" "$pkgdir/usr/lib/systemd/user/annexd.service"
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

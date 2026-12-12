@@ -34,6 +34,8 @@ Cargo workspace (PLAN.md section 5):
 
 - `dist/annexd.service`: systemd user unit (M4; enabled at login with the Plasma session, installed by the
   PC package through arch-config).
+- `dist/arch/PKGBUILD`: the PC package `annexd` (built by arch-config's `annex` task at a pinned, pushed commit). The
+  Surface package `annex` is `~/Desktop/surface-rt/build/repo/annex/PKGBUILD` (cross-built from a pinned commit).
 
 ## Commands
 
@@ -78,6 +80,8 @@ Cargo workspace (PLAN.md section 5):
 
 ## Working rules
 
+- Public repo: github.com/Moudoux/annex (`origin`, HTTPS). Commits use the noreply author set in this repo's
+  git config; nothing private (keys, personal email addresses, logs from `scratch/`) goes into tracked files.
 - Global rules apply: no sudo, never read secrets (everything in `~/.local/state/annex/` and
   `~/.local/state/annex-view/` (keys, peers, the portal restore token) is secret: never print
   or copy it; test stores under `scratch/` are throwaway), no commits unless asked in that
