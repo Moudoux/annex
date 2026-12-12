@@ -7,13 +7,13 @@
 
 pkgname=annexd
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc="Use a Surface RT as a wireless monitor: streams a KWin virtual output with NVENC"
 arch=(x86_64)
 license=(MIT)
 # Linked: FFmpeg (libavcodec, libavutil), PipeWire. At run time: NVENC (nvidia-utils), KWin's
 # zkde_screencast (the virtual monitor), the KDE portal's RemoteDesktop (touch through libei).
-depends=(glibc gcc-libs ffmpeg pipewire nvidia-utils kwin xdg-desktop-portal-kde)
+depends=(glibc gcc-libs ffmpeg pipewire nvidia-utils kwin xdg-desktop-portal-kde hicolor-icon-theme)
 # clang: bindgen for the PipeWire and FFmpeg bindings
 makedepends=(cargo clang)
 # makepkg's LTO would compile C parts of the -sys crates to GCC LTO bytecode that Rust's linker can't read.
@@ -42,5 +42,9 @@ check() {
 package() {
   install -Dm755 "$srcdir/target/release/annexd" "$pkgdir/usr/bin/annexd"
   install -Dm644 "$_root/dist/annexd.service" "$pkgdir/usr/lib/systemd/user/annexd.service"
+  local icon
+  for icon in apps/annex status/annex-{connected,waiting,pairing,paused}-symbolic; do
+    install -Dm644 "$_root/dist/icons/hicolor/scalable/$icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/$icon.svg"
+  done
   install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

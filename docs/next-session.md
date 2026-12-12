@@ -1,11 +1,20 @@
 # Next session
 
+Updated 2026-12-13 ~00:15 (on the PC): **app icon, README header and a Plasma tray icon for annexd** (PLAN 4.3,
+`dist/icons/`, `status.rs`, `tray.rs`), committed; annexd 0.1.0-4 builds with `makepkg`. Tested beside the installed annexd, in a network namespace
+(`unshare -c -n --keep-caps`) with throwaway keys, `ANNEX_TEST_SOURCE=pattern` and the session bus filtered by
+`xdg-dbus-proxy` (no portal prompt): Plasma draws all four icons in the panel's colours; the menu calls (over D-Bus, not
+the mouse) disconnect annex-view, keep it out, let it back in, cancel a pairing question and quit. **Not tried: the Surface itself (that it
+waits while connections are off and comes back), real clicks in the menu, the macOS build** (`session.rs`, `pipeline.rs`,
+`sender.rs` and `main.rs` changed, `mac/tray.rs` is new: run `just check-mac`).
+arch-config's annex pin moves to this commit (0.1.0-4); installing is the user's (`taskpod main.task -r annex`). Before that:
+
 Updated 2026-12-12 ~23:05 (on the PC): **the picture no longer jumps on touches near the top or left edge** (0.1.0-3
 of the Surface package). annex never set its xdg window geometry, so it defaulted to the bounds including the circle
 subsurfaces: a circle sticking out at the top/left moved the origin by up to 40 px and rtshell shifted the whole
 picture. Now `App::set_geometry` sets it to the attached buffer's size. Checked on the Surface with scripted touches at
-(700,8) and (8,400) on the "Looking for your PC" screen: 0.1.0-2 shifts 32 px, the new build doesn't move. Same code path for
-video, not looked at with a live stream. `just check` passes. Before that:
+(700,8) and (8,400) on the "Looking for your PC" screen: 0.1.0-2 shifts 32 px, the new build doesn't move. 0.1.0-3 is
+installed on the Surface and the user confirms it works. `just check` passes. Before that:
 
 Updated 2026-12-12 ~23:00 (on the Mac): **macOS refines coarse pictures too** (PLAN 4.7) and annexd.app is
 installed in /Applications (`just mac-install`). VideoToolbox measured on synthetic scenes, decoded against the source:

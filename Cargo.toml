@@ -28,7 +28,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false, features 
 snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] } # remote_desktop needs screencast to build
 reis = { version = "0.7", features = ["tokio"] }
-zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"] }
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"

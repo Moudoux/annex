@@ -22,8 +22,9 @@ Cargo workspace (PLAN.md section 5):
   encodes in the process callback), `encode.rs` (NVENC settings), `refine.rs` (encodes a coarse picture
   again while the screen is still; pure logic), `sender.rs` (packetise, pace,
   answer NACKs, keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
-  notification), `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
-  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast` with the same
+  notification), `status.rs` (what the tray says; pure logic), `tray.rs` (StatusNotifierItem + dbusmenu by hand on zbus),
+  `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
+  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast`, `tray` (only logs) with the same
   interfaces (PLAN 4.7); a change to one side's interface needs the other.
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
@@ -35,6 +36,8 @@ Cargo workspace (PLAN.md section 5):
   `font.bin`, baked by `crates/annex/fonts/bake.py`), `annex.desktop` (installed on the Surface in
   `~/.local/share/applications`).
 
+- `dist/icons/`: the app icon (README, package) and the tray's state icons; the `ColorScheme-*` classes in them let
+  Plasma recolour them. `ANNEX_ICONS=<dir>` finds them without the package (`just daemon` sets it).
 - `dist/annexd.service`: systemd user unit (M4; enabled at login with the Plasma session, installed by the
   PC package through arch-config).
 - `dist/arch/PKGBUILD`: the PC package `annexd` (built by arch-config's `annex` task at a pinned, pushed commit). The

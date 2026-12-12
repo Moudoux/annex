@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>annex</title>
+  <!-- One picture across two screens: the PC's monitor and the Surface that extends it. -->
+  <defs>
+    <linearGradient id="tile" x1="80" y1="16" x2="432" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b2360"/>
+      <stop offset="1" stop-color="#0b0d24"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="72" y1="120" x2="456" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5b3df5"/>
+      <stop offset=".5" stop-color="#b03df0"/>
+      <stop offset="1" stop-color="#ff5c9a"/>
+    </linearGradient>
+    <linearGradient id="wave1" x1="72" y1="0" x2="456" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset=".45" stop-color="#6d7bff"/>
+      <stop offset=".75" stop-color="#d873e0"/>
+      <stop offset="1" stop-color="#ffb35c"/>
+    </linearGradient>
+    <linearGradient id="wave2" x1="72" y1="0" x2="456" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7cf5e6"/>
+      <stop offset=".45" stop-color="#a9c8ff"/>
+      <stop offset=".75" stop-color="#f3c4f5"/>
+      <stop offset="1" stop-color="#fff0c2"/>
+    </linearGradient>
+    <clipPath id="screens">
+      <path d="M94 112H342a22 22 0 0 1 22 22V212H286a38 38 0 0 0-38 38V320H94a22 22 0 0 1-22-22V134a22 22 0 0 1 22-22Z"/>
+      <rect x="268" y="232" width="188" height="136" rx="20"/>
+    </clipPath>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="4"/>
+  <path d="M168 312h60v56h8a14 14 0 0 1 0 28H160a14 14 0 0 1 0-28h8Z" fill="#8d8ac4"/>
+  <g clip-path="url(#screens)">
+    <rect x="64" y="104" width="400" height="272" fill="url(#sky)"/>
+    <path d="M64 250C130 170 190 190 250 244S380 318 464 226V376H64Z" fill="url(#wave1)"/>
+    <path d="M64 306C140 236 200 262 262 300S390 356 464 292V376H64Z" fill="url(#wave2)"/>
+  </g>
+</svg>

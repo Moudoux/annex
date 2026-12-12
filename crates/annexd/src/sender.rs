@@ -18,6 +18,7 @@ use annex_proto::video::Packetiser;
 use tracing::{debug, info, warn};
 
 use crate::clock::now_us;
+use crate::status::Live;
 
 /// One encoded picture (H.264 Annex B; a keyframe starts with its SPS and PPS).
 pub struct EncodedFrame {
@@ -118,6 +119,7 @@ pub fn run(
     link: Arc<Link>,
     rx: Receiver<Input>,
     gate: Arc<Mutex<Gate>>,
+    live: Arc<Live>,
 ) {
     let mut pk = Packetiser::new(session);
     let mut s = Sender {
@@ -207,6 +209,7 @@ pub fn run(
             t0 += t_nack.elapsed();
             s.out.send(d);
         }
+        live.sent(f.data.len());
         s.stats.frame(
             &f,
             count,

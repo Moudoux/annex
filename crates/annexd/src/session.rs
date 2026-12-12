@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use annex_keys::{PublicKey, Store};
 use annex_proto::control::{self, ByeReason, Message};
@@ -26,6 +26,7 @@ use crate::clock::now_us;
 use crate::input::Input;
 use crate::notify::Notifier;
 use crate::pipeline::Pipeline;
+use crate::status::{Live, Mode, Viewer};
 
 const TIMEOUT: Duration = Duration::from_micros(control::TIMEOUT_US);
 /// How long the pairing question waits for the user (PLAN 4.1).
@@ -50,12 +51,20 @@ pub struct Shared {
     /// Keys rejected (or not answered) since annexd started.
     ignored: Mutex<HashSet<PublicKey>>,
     notifier: Notifier,
-    /// Becomes true when annexd is asked to stop (SIGTERM, Ctrl+C).
-    stop: watch::Receiver<bool>,
+    /// Leaves `On` when annexd is asked to stop (SIGTERM, Ctrl+C) or the user disconnects.
+    mode: watch::Receiver<Mode>,
+    /// The device being served, for the tray.
+    viewer: watch::Sender<Viewer>,
 }
 
 impl Shared {
-    pub fn new(keys: Keypair, store: Store, input: Input, stop: watch::Receiver<bool>) -> Self {
+    pub fn new(
+        keys: Keypair,
+        store: Store,
+        input: Input,
+        mode: watch::Receiver<Mode>,
+        viewer: watch::Sender<Viewer>,
+    ) -> Self {
         Self {
             keys,
             store,
@@ -63,8 +72,23 @@ impl Shared {
             busy: AtomicBool::new(false),
             ignored: Mutex::new(HashSet::new()),
             notifier: Notifier::default(),
-            stop,
+            mode,
+            viewer,
         }
+    }
+}
+
+/// Resolves when sessions must end. A dropped sender (annexd exiting) counts too.
+async fn ended(mode: &mut watch::Receiver<Mode>) {
+    let _ = mode.wait_for(|m| *m != Mode::On).await;
+}
+
+/// Says that nobody is connected when the session ends, however it ends.
+struct ViewerGuard<'a>(&'a watch::Sender<Viewer>);
+
+impl Drop for ViewerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(Viewer::None);
     }
 }
 
@@ -180,6 +204,7 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Re
         ch.bye(ByeReason::Busy).await;
         return Ok(());
     };
+    let _viewer = ViewerGuard(&shared.viewer);
 
     let hello = ch.recv().await?;
     let Some(Message::Hello {
@@ -232,18 +257,27 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Re
         }
     }
 
-    stream_video(ch, peer, udp_port, link, &shared).await
+    stream_video(ch, peer, udp_port, name, link, &shared).await
 }
 
 /// Ask the user about a new viewer; answer its pings meanwhile.
 async fn pair(ch: &mut Channel, shared: &Shared, name: &str, code: u16) -> Result<Decision> {
     ch.send(Message::PairPending).await?;
     info!(device = %name, code = format_args!("{code:04}"), "new viewer: asking the user");
+    shared.viewer.send_replace(Viewer::Pairing {
+        device: name.to_owned(),
+        code,
+    });
+    let mut mode = shared.mode.clone();
     let ask = shared.notifier.ask(name, code, PAIRING_TIMEOUT);
     tokio::pin!(ask);
     loop {
         tokio::select! {
             d = &mut ask => return d,
+            _ = ended(&mut mode) => {
+                ch.bye(ByeReason::Normal).await;
+                return Err("connections turned off during pairing".into());
+            }
             m = ch.recv() => match m? {
                 None => return Err("viewer left during pairing".into()),
                 Some(Message::Ping { t_us }) => {
@@ -260,25 +294,36 @@ async fn stream_video(
     mut ch: Channel,
     peer: SocketAddr,
     udp_port: u16,
+    device: String,
     link: Arc<Link>,
     shared: &Shared,
 ) -> Result<()> {
+    let mut mode = shared.mode.clone();
+    if *mode.borrow() != Mode::On {
+        // Turned off during the handshake: don't make a monitor appear and disappear.
+        ch.bye(ByeReason::Normal).await;
+        return Ok(());
+    }
     let session = getrandom::u32()?;
     let dest = SocketAddr::new(peer.ip(), udp_port);
     let (failed_tx, mut failed_rx) = unbounded_channel();
-    let pipeline =
-        match tokio::task::spawn_blocking(move || Pipeline::start(session, dest, link, failed_tx))
-            .await?
-        {
-            Ok(p) => p,
-            Err(e) => {
-                ch.bye(ByeReason::Failed).await;
-                return Err(e);
-            }
-        };
+    let live = Arc::new(Live::default());
+    let counts = live.clone();
+    let start = move || Pipeline::start(session, dest, link, counts, failed_tx);
+    let pipeline = match tokio::task::spawn_blocking(start).await? {
+        Ok(p) => p,
+        Err(e) => {
+            ch.bye(ByeReason::Failed).await;
+            return Err(e);
+        }
+    };
     info!(session = format_args!("{session:08x}"), %dest, "streaming");
     shared.input.session_start();
-    let mut stop = shared.stop.clone();
+    shared.viewer.send_replace(Viewer::Connected {
+        device,
+        since: Instant::now(),
+        live,
+    });
     let result: Result<()> = async {
         ch.send(Message::Welcome {
             session,
@@ -315,10 +360,9 @@ async fn stream_video(
                     ch.bye(ByeReason::Failed).await;
                     return Err(e.into());
                 }
-                // A dropped sender (annexd exiting) counts as a stop too.
-                _ = async { stop.wait_for(|s| *s).await.map(|_| ()) } => {
+                _ = ended(&mut mode) => {
                     ch.bye(ByeReason::Normal).await;
-                    info!("annexd stopping: told the viewer");
+                    info!("ending the session: told the viewer");
                     return Ok(());
                 }
             }

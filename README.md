@@ -1,6 +1,29 @@
+<div align="center">
+
+<img src="dist/icons/hicolor/scalable/apps/annex.svg" width="180" alt="annex: one picture across a monitor and a Surface">
+
 # annex
 
-Turns a Microsoft Surface RT into a wireless third monitor for a Linux PC running KDE Plasma 6 on Wayland.
+**Your old Surface RT, now a wireless touch monitor.**
+
+Native 1366x768 at 60 Hz, multi-touch, encrypted, no configuration.
+
+![Linux](https://img.shields.io/badge/Linux-Wayland-5b3df5?style=for-the-badge&logo=linux&logoColor=white)
+![KDE Plasma 6](https://img.shields.io/badge/KDE-Plasma_6-8a3df2?style=for-the-badge&logo=kde&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-2024-b03df0?style=for-the-badge&logo=rust&logoColor=white)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-ff5c9a?style=for-the-badge)](LICENSE)
+
+[How it works](#how-it-works) •
+[Status](#status) •
+[Requirements](#requirements) •
+[Building](#building) •
+[Design](docs/PLAN.md)
+
+</div>
+
+---
+
+annex turns a Microsoft Surface RT into a wireless third monitor for a Linux PC running KDE Plasma 6 on Wayland.
 
 The PC daemon, `annexd`, asks KWin for a 1366x768 virtual monitor, encodes it with NVENC and streams it over
 UDP. On the Surface, the `annex` app decodes the stream on the Tegra 3's hardware decoder and shows it at the
@@ -24,6 +47,8 @@ general screen-sharing tool.
   Skipped and repeated vblanks are counted.
 - **Touch.** Each touch gets a circle drawn on the Surface at once, without waiting for the PC. The touch is
   then sent to the PC and injected through the RemoteDesktop portal (libei).
+- **Tray icon.** On Plasma, annexd's tray icon shows whether a device is connected. Its menu shows the frame rate,
+  bitrate and connection time, and disconnects: the PC then can't be found until you allow connections again.
 - **No configuration.** No config files, and no IP addresses or ports to type. Environment variables exist
   only for debugging.
 
@@ -88,10 +113,10 @@ On Arch, [dist/arch/PKGBUILD](dist/arch/PKGBUILD) packages annexd with its syste
 |---|---|
 | `crates/annex-proto` | Wire format: packetising, reassembly, NACK tracking, retransmit history, pacing, Noise handshake and pairing codes. No I/O; also builds for armv7. |
 | `crates/annex-keys` | Key store (`~/.local/state/<app>/`). |
-| `crates/annexd` | PC daemon: virtual output, PipeWire capture, NVENC, sender, sessions, notifications, touch injection. |
+| `crates/annexd` | PC daemon: virtual output, PipeWire capture, NVENC, sender, sessions, notifications, tray icon, touch injection. |
 | `crates/annex-view` | x86 test viewer. |
 | `crates/annex` | Surface app: networking, tegra_vde decode, display, touch, status screens. |
-| `dist/` | systemd user unit and the Arch PKGBUILD. |
+| `dist/` | Icons, systemd user unit, macOS app files and the Arch PKGBUILD. |
 | `docs/` | Design (`PLAN.md`) and working notes. |
 
 ## Licence

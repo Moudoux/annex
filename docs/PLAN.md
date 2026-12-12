@@ -262,6 +262,13 @@ PC (annexd)                                          Surface (annex)
   arch-config's nftables.conf (`lan` chain), and OpenSnitch an allow rule for annexd. Video
   is sent from the PC (outbound), so it needs no inbound rule. (M1)
 - Runs as a systemd user service; logs to the journal.
+- Tray icon (`tray.rs`, added 2026-12-13; texts in `status.rs`): a StatusNotifierItem written on `zbus` (its `service`
+  feature, no new crate). One icon per state: connected, not connected, a device asks to pair, connections off. The
+  menu has the state, fps / Mbit/s / time connected (once a second, only while connected), Disconnect and Quit.
+  **Disconnect turns connections off**: the Surface reconnects by itself within a second of a `Bye`, so annexd also
+  closes the control port and stops the beacon until "Allow connections". To the Surface that looks like a PC
+  that is off (no wire change). Not remembered: annexd starts with connections on. Quit is a clean exit, so systemd
+  doesn't restart it before the next login. macOS has no icon (`mac/tray.rs` only logs).
 
 ### 4.4 Surface app (`annex`)
 
@@ -442,7 +449,7 @@ annex/
 Shared: `snow` (Noise; chacha20poly1305 + blake2 + curve25519 resolvers only), `rand_core`/`getrandom`, `thiserror`, `tracing` + `tracing-journald`,
 `tracing-subscriber` (stderr logs; added 2026-12-11).
 PC: `ashpd` (portals; tokio), `reis` (libei client, via ashpd), `pipewire` (pipewire-rs),
-`ffmpeg-next` (NVENC via system FFmpeg; features codec + format), `zbus` (notifications; comes
+`ffmpeg-next` (NVENC via system FFmpeg; features codec + format), `zbus` (notifications, tray icon; comes
 with ashpd), `tokio`, `wayland-client`/`wayland-scanner` (zkde_screencast), `nix`.
 annex-view (PC test tool): `ffmpeg-next` (+ software-scaling), `smithay-client-toolkit`
 (added 2026-12-11). annexd also `futures-util` (StreamExt for reis/zbus streams; already

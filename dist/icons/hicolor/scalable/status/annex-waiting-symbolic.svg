@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22">
+  <!-- No Surface connected. The classes let Plasma recolour it to the panel's colours. -->
+  <defs>
+    <style type="text/css" id="current-color-scheme">
+      .ColorScheme-Text { color:#232629; }
+      .ColorScheme-Highlight { color:#3daee9; }
+      .ColorScheme-NeutralText { color:#f67400; }
+    </style>
+  </defs>
+  <path class="ColorScheme-Text" fill="currentColor" fill-opacity=".6" d="M3 4H17V9H16V5H4V14H9V15H3ZM6 17H9V18H6Z"/>
+  <path class="ColorScheme-Text" fill="currentColor" fill-rule="evenodd" fill-opacity=".6" d="M11 11H20V18H11ZM12 12V17H19V12Z"/>
+</svg>

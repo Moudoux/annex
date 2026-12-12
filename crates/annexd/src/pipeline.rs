@@ -20,6 +20,7 @@ use crate::clock::now_us;
 use crate::encode::Encoder;
 use crate::screencast::VirtualOutput;
 use crate::sender::{self, Input};
+use crate::status::Live;
 use crate::testsrc::TestSource;
 
 pub struct Pipeline {
@@ -40,6 +41,7 @@ impl Pipeline {
         session: u32,
         dest: SocketAddr,
         link: Arc<Link>,
+        live: Arc<Live>,
         failed: UnboundedSender<String>,
     ) -> Result<Self> {
         // Open the encoder first: if it fails, no monitor appears and disappears.
@@ -70,7 +72,7 @@ impl Pipeline {
             .name("sender".into())
             .spawn(move || {
                 crate::clock::precise_sleep();
-                sender::run(session, socket, link, rx, g)
+                sender::run(session, socket, link, rx, g, live)
             })?;
 
         let force_key = Arc::new(AtomicBool::new(false));

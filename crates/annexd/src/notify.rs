@@ -63,7 +63,7 @@ impl Drop for CloseOnDrop {
 }
 
 /// Markup-escape text from the other device (the body may be rendered as rich text).
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -107,7 +107,7 @@ async fn ask(
         .notify(
             "annex",
             0,
-            "video-display",
+            "annex",
             &format!("Pair with {} — code {code:04}", escape(device)),
             &body,
             &[ACCEPT, "Accept", REJECT, "Reject"],
