@@ -255,8 +255,10 @@ PC (annexd)                                          Surface (annex)
 ### 4.4 Surface app (`annex`)
 
 - Wayland client for rtshell: xdg-toplevel fullscreen, `.desktop` entry so it's on Home.
-- While running: idle inhibit (no screen dimming), Wi-Fi power save off via NetworkManager
-  D-Bus if allowed unprivileged (else a documented system change), restore on exit.
+- While running: idle inhibit (no screen dimming). Wi-Fi power save: **off for good through the
+  Surface's NetworkManager connection** (`802-11-wireless.powersave = disable` on "Annex", set by the
+  user 2026-12-11; decided 2026-12-12 to keep it that way instead of annex toggling it over D-Bus: no
+  zbus on the Surface, no polkit question; costs some battery while idle on that network).
 - Decode: tegra_vde through the V4L2 stateless H.264 API (request API). **All V4L2 buffers
   (capture and bitstream) are tegra-drm GEM buffers** allocated on `/dev/dri/renderD128` (no
   root) and imported as DMABUF; the bitstream is written through a write-combined mmap. The
@@ -484,9 +486,11 @@ Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the u
    loss/NACK totals). No on-screen overlay (it would take the video out of direct scanout).
    **Built 2026-12-12** (next-session "M4 step 2"): skips, repeats and latency are reported apart for
    the first 5 s of video (the start-up burst: ~12 skips, ~240 ms) and after it.
-3. Loss and reconnect tuning: Wi-Fi power save off while streaming (NetworkManager D-Bus if
-   unprivileged, PLAN 4.4), after a loss try the last address at once, a beacon probe at launch, a Bye
-   on SIGTERM; a 10-minute Wi-Fi run before and after (the 60 ms NACK give-up).
+3. Loss and reconnect tuning: after a loss and at launch, try the last PC's address directly besides
+   waiting for a beacon; a Bye on SIGTERM; a 10-minute Wi-Fi run (the 60 ms NACK give-up). Wi-Fi power
+   save needs nothing (already off by the connection setting, 4.4; decided 2026-12-12).
+   **Built 2026-12-12** (next-session "M4 step 3"): launch -> first frame ~0.61 s, annexd restart -> video
+   ~0.5 s; 10-minute Wi-Fi run: 0 frames lost, the NACK give-up never reached, so no loss tuning.
 4. PKGBUILDs (annexd + unit: arch-config; annex + `.desktop`: `[surface]`), after the font's full OFL
    text is added; source `git+file://` until a GitHub repo is decided.
 

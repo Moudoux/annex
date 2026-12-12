@@ -28,7 +28,7 @@ use crate::clock::now_us;
 use crate::decode::worker::DisplayTx;
 use crate::display::ToDisplay;
 use crate::net::receive::{Counters, Job};
-use crate::net::{self, ClockSync, ConnectError, Session};
+use crate::net::{self, ClockSync, ConnectError, Session, Target};
 use crate::status::Screen;
 use crate::summary;
 use crate::{Error, Shared};
@@ -76,6 +76,46 @@ impl Ui {
     }
 }
 
+/// Where the last PC's address and public key are kept between runs (nothing secret: a
+/// cache; a missing or stale one only costs the direct try).
+fn last_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))?;
+    Some(base.join("annex").join("last-pc"))
+}
+
+fn load_last() -> Option<Target> {
+    let text = std::fs::read_to_string(last_path()?).ok()?;
+    parse_last(&text)
+}
+
+fn save_last(t: &Target) {
+    let Some(path) = last_path() else { return };
+    let hex: String = t.key.iter().map(|b| format!("{b:02x}")).collect();
+    let r = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, format!("{} {hex}\n", t.addr)));
+    if let Err(e) = r {
+        warn!("saving {}: {e}", path.display());
+    }
+}
+
+/// `"ADDR:PORT HEXKEY"`.
+fn parse_last(text: &str) -> Option<Target> {
+    let (addr, hex) = text.trim().split_once(' ')?;
+    let addr = addr.parse().ok()?;
+    let mut key = [0u8; annex_proto::noise::KEY_LEN];
+    if hex.len() != key.len() * 2 {
+        return None;
+    }
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(Target { addr, key })
+}
+
 /// The ended session's summary line. Frames of it the display still presents are left out
 /// (the totals now belong to no session).
 fn log_summary(shared: &Shared, generation: u64) {
@@ -115,6 +155,8 @@ pub fn run(
 ) {
     // The PC whose stream was lost (the searching screen says "Reconnecting to ...").
     let mut lost: Option<String> = None;
+    // The last PC streamed from (this run, else the last run's): tried directly.
+    let mut last = load_last();
     // Retrying after Busy/Failed: keep that screen a while.
     let mut retrying = false;
     // The last refusal was a pairing timeout (a retry is refused at once, without asking).
@@ -126,10 +168,14 @@ pub fn run(
         } else {
             Duration::ZERO
         };
-        let found = net::discover(store, &shared.stop, slow_after, &mut || {
-            ui.show(searching.clone())
-        });
-        let pc = match found {
+        let found = net::discover(
+            store,
+            &shared.stop,
+            slow_after,
+            &mut || ui.show(searching.clone()),
+            last,
+        );
+        let mut pc = match found {
             Ok(Some(pc)) => pc,
             Ok(None) => break,
             Err(e) => {
@@ -143,7 +189,8 @@ pub fn run(
         };
         retrying = false;
         let name = pc.name.clone();
-        let r = net::connect(&pc, store, keys, &shared.stop, &mut |code| {
+        let direct = pc.is_direct();
+        let r = net::connect(&mut pc, store, keys, &shared.stop, &mut |code| {
             ui.show(Screen::Pairing {
                 pc: name.clone(),
                 code,
@@ -152,6 +199,14 @@ pub fn run(
         match r {
             Ok(s) => {
                 ui.show(Screen::Connected { pc: name.clone() });
+                let target = Target {
+                    addr: pc.addr,
+                    key: *s.link.remote_key(),
+                };
+                if last != Some(target) {
+                    save_last(&target);
+                    last = Some(target);
+                }
                 let generation = shared.session.fetch_add(1, Ordering::AcqRel) + 1;
                 *shared.summary.lock().unwrap() = summary::Totals::new(generation, now_us());
                 ui.video(generation);
@@ -208,8 +263,15 @@ pub fn run(
             }
             Err(ConnectError::Other(e)) => {
                 warn!("connecting to {}: {e}", pc.addr);
+                // Most likely annexd restarting (the old one closing). With a PC to try
+                // directly, discovery tries it every 250 ms anyway: no point waiting longer.
+                let wait = if direct || last.is_some() {
+                    net::DIRECT_EVERY
+                } else {
+                    ERROR_RETRY
+                };
                 ui.show(Screen::Searching { pc: lost.clone() });
-                if !pause(shared, ERROR_RETRY) {
+                if !pause(shared, wait) {
                     break;
                 }
             }
@@ -322,4 +384,22 @@ fn run_session(
         why = format!("{r} ({why})");
     }
     why
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_pc_round_trip() {
+        let t = Target {
+            addr: "192.168.1.10:47801".parse().unwrap(),
+            key: std::array::from_fn(|i| i as u8 * 7),
+        };
+        let hex: String = t.key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_last(&format!("{} {hex}\n", t.addr)), Some(t));
+        assert_eq!(parse_last("192.168.1.10:47801 abcd"), None);
+        assert_eq!(parse_last("garbage"), None);
+        assert_eq!(parse_last(""), None);
+    }
 }

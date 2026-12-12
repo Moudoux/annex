@@ -1,5 +1,12 @@
 # Next session
 
+Updated 2026-12-12 ~16:40: **M4 step 2 committed as `2535c74`; step 3 (loss and reconnect tuning) built and
+measured, uncommitted** (block "M4 step 3" under "Start here"): launch -> first frame ~0.61 s (was 0.6-1.4 s),
+annexd restart -> video 0.49-0.53 s (was 1.46 s), clean quit on SIGTERM; 10-minute Wi-Fi run: 0 frames lost,
+NACK give-up never reached (no tuning needed). **Found**: the display misses the < 1 event per 10 s gate on
+the clip (2.94 over 10 min) with a clean network: the open "latency level" item, now the most important one.
+Next: step 4 (PKGBUILDs), or that display issue first (the user's call). Before that:
+
 Updated 2026-12-12 ~16:15: **M4 step 1 committed as `b97fc71`; step 2 (`annex --stats`) built and tested,
 uncommitted** (block "M4 step 2" under "Start here"). Next: step 3 (loss and reconnect tuning). Before that:
 
@@ -49,6 +56,50 @@ with a broadcast beacon, touch from `annex-view` injected through the portal + l
 desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
+
+**M4 step 3 (2026-12-12 ~16:40; done, uncommitted).** PLAN 7 M4.3. Wi-Fi power save: nothing to do (off for
+good through the "Annex" connection, PLAN 4.4, decided by the user).
+- **Code, annex.** `net::discover(..., direct: Option<Target>)`: besides waiting for beacons, tries a TCP
+  connect to the last PC streamed from every 250 ms (`DIRECT_EVERY`, 150 ms timeout) for the first 30 s
+  (`DIRECT_FOR`; after that only beacons: a sleeping PC makes every try an ARP broadcast), only if its key is
+  among this store's peers; a connected try is handed to `connect` (`Pc.stream`), and the handshake must
+  prove the key. `connection.rs`: the last PC (`Target`: address + public key) is kept in memory and in
+  `~/.cache/annex/last-pc` on the Surface (`ADDR:PORT HEXKEY`, not secret, written when it changes; for the
+  next launch); after a failed connect the retry waits 250 ms instead of 1 s when there is a PC to try
+  directly. `main.rs`: SIGTERM/SIGINT are blocked in all threads and taken by a `signals` thread that sets
+  the stop flag: the app quits like closing the window (Bye, session summary). `display.rs`: the reconnect
+  timer only stops on a frame of a newer session (a late frame of the lost one logged "video back 4 ms").
+- **Code, annexd.** On stop it closes the listening socket and stops beaconing at once: before that, a viewer
+  retrying while the old annexd drained was accepted by the kernel and then reset, or found it by a last
+  beacon and was refused, and waited 1 s.
+- **Measured** (clip source; the AP is now on **100-112, 80 MHz**, not 52/80: see "Wi-Fi channel" below;
+  logs `scratch/m4/s3-*`):
+  - launch -> first frame, 5 each: beacon only 1098 / 1438 / 601 / 985 / 1355 ms (beacon after 12-836 ms);
+    **direct 598 / 638 / 639 / 605 / 581 ms** (connected 2-3 ms after start);
+  - annexd restart (SIGTERM, then start at once), 3x: **video back 528 / 525 / 490 ms** after the loss (step 4:
+    1464 ms); found by the new annexd's first beacon after 72-116 ms (its direct try at t0 was refused: not up
+    yet). The rest is annexd starting its pipeline (~340 ms Hello -> Welcome);
+  - SIGTERM to annex: "SIGTERM: quitting", session ended ("annex quits") and summary 39 ms later, annexd saw
+    the viewer go at once;
+  - PC suspend/resume not re-measured (Claude blocks sleep): expected ~unchanged for sleeps over 30 s (beacons
+    only by then), better for short ones (direct tries).
+  - **10-minute Wi-Fi run** (610 s, clip, 60 fps motion): **0 frames lost, 0 keyframe requests**; 27 datagrams
+    missing in 3 bursts, all recovered (0 abandoned); 6 gaps > 50 ms (longest 72 ms); control TCP retransmits 0.
+    The 60 ms NACK give-up was never reached: **no loss tuning needed** on this channel.
+  - Same run, display: **2.94 skips+repeats per 10 s** after the first 5 s (90 skips, 88 repeats in 605 s),
+    capture->shown p50 50.2 p99 62.0 max 79.4 ms. Misses the < 1 per 10 s gate with no loss behind it: see
+    "Display events without loss" below.
+- **Display events without loss (open, most important now).** Clip runs today, all with 0 frames lost: 0.00,
+  0.72, 2.10, 2.79, 2.94, 10.05 events per 10 s after warm-up; M3 step 2 measured 0.12 on the clip (10 min).
+  Same as the open "latency level" and "no-touch baseline worse than step 2" items; now visible in every
+  session summary. Not investigated. Start from `--trace` + `analyze.py` on a run with many events.
+- **Wi-Fi channel (2026-12-12).** The U7 Lite moved itself from 52 (80 MHz, set 2026-12-11) to **100-112
+  (80 MHz)**: "Channel AI Optimization" runs nightly at 03:00 on both bands (user's screenshot). Airtime scan
+  (user): low use on 36-112; strongest neighbours on 36-48 (~-68 dBm, where the M3 stalls were), weak ones on
+  100-112 (-82 to -95). The Surface (802.11n) links at 40 MHz, MCS 15, 300 Mbit/s, -42 dBm. Suggested to the
+  user: turn the nightly optimisation off for 5 GHz and pin a measured-good channel (100-112 ran clean above;
+  52-64 did in M3), since it can move to an unmeasured or busy channel any night. Both are DFS channels: a
+  radar event forces a move (about a minute of silence on a move to another DFS channel).
 
 **M4 step 2 (2026-12-12 ~16:15; done, uncommitted).** PLAN 7 M4.2, as agreed: log lines + a per-session summary,
 no overlay.

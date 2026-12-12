@@ -124,5 +124,9 @@ Cargo workspace (PLAN.md section 5):
   Surface; each Accept adds that throwaway key to annexd's peers.
 - Claude Code holds a `block` sleep inhibitor while it works: `systemctl suspend` from a Claude command does
   nothing. PC sleep tests: the user suspends after Claude's turn; run annex detached on the Surface.
+- annex on the Surface keeps the last PC's address and public key in `~/.cache/annex/last-pc` (not secret) and
+  tries it directly for 30 s while searching; delete it to measure beacon-only discovery.
+- The U7 Lite's nightly "Channel AI Optimization" (03:00) can move 5 GHz to another channel: check the channel
+  (`iw dev mlan0 link` on the Surface) when Wi-Fi numbers change.
 - `gst-launch pipewiresrc` needs `target-object=<object.serial>` (from `pw-cli info <id>`) in
   PipeWire 1.6; zkde's `serial` event is not that serial.

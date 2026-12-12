@@ -31,10 +31,33 @@ const UDP_RCVBUF: i32 = 1 << 20;
 /// A PC found by discovery (or `ANNEX_PC`).
 pub struct Pc {
     pub addr: SocketAddr,
-    /// The key from its beacon; the handshake must prove it.
+    /// The key from its beacon (or the paired PC tried directly); the handshake must prove it.
     key: Option<PublicKey>,
     pub name: String,
+    /// Already connected (a direct try that got through): `connect` uses it.
+    stream: Option<TcpStream>,
 }
+
+impl Pc {
+    /// Reached by a direct try (not from a beacon or `ANNEX_PC`).
+    pub fn is_direct(&self) -> bool {
+        self.stream.is_some()
+    }
+}
+
+/// The last PC streamed from: discovery also tries it directly ([`discover`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub addr: SocketAddr,
+    pub key: PublicKey,
+}
+
+/// Direct tries: how often, how long each may take (a sleeping PC answers nothing; annexd
+/// down on a PC that is up refuses at once), and for how long after discovery starts (it
+/// costs the Wi-Fi radio wakeups; beacons alone find a PC that comes back later).
+pub const DIRECT_EVERY: Duration = Duration::from_millis(250);
+const DIRECT_TIMEOUT: Duration = Duration::from_millis(150);
+const DIRECT_FOR: Duration = Duration::from_secs(30);
 
 /// How often discovery looks at `stop` while no beacon comes.
 const DISCOVER_POLL: Duration = Duration::from_millis(250);
@@ -50,6 +73,7 @@ pub fn discover(
     stop: &AtomicBool,
     slow_after: Duration,
     slow: &mut dyn FnMut(),
+    direct: Option<Target>,
 ) -> Result<Option<Pc>> {
     if let Ok(pc) = std::env::var("ANNEX_PC") {
         let with_port = if pc.contains(':') {
@@ -65,18 +89,57 @@ pub fn discover(
             addr,
             key: None,
             name: pc,
+            stream: None,
         }));
     }
     let known = store.peers()?;
+    // Only a PC this device is paired with (a fresh key store is a new device).
+    let direct = direct.and_then(|t| {
+        let peer = known.iter().find(|p| p.key == t.key)?;
+        Some((t, peer.name.clone()))
+    });
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, BEACON_PORT))
         .map_err(|e| format!("listen for beacons on UDP {BEACON_PORT}: {e}"))?;
     sock.set_read_timeout(Some(DISCOVER_POLL))?;
-    debug!("looking for annexd (UDP {BEACON_PORT})");
+    debug!(
+        direct = ?direct.as_ref().map(|(t, _)| t.addr),
+        "looking for annexd (UDP {BEACON_PORT})"
+    );
     let mut buf = [0; 256];
     let t0 = Instant::now();
     let mut slow_called = false;
     let mut first: Option<(Pc, Instant)> = None;
+    let mut next_direct = t0;
     while !stop.load(Ordering::Acquire) {
+        if let Some((t, name)) = direct.as_ref().filter(|_| t0.elapsed() < DIRECT_FOR) {
+            let now = Instant::now();
+            if now >= next_direct {
+                next_direct = now + DIRECT_EVERY;
+                match TcpStream::connect_timeout(&t.addr, DIRECT_TIMEOUT) {
+                    Ok(stream) => {
+                        info!(
+                            "reached paired PC \"{name}\" at {} directly after {:.0} ms",
+                            t.addr,
+                            t0.elapsed().as_secs_f64() * 1e3
+                        );
+                        return Ok(Some(Pc {
+                            addr: t.addr,
+                            key: Some(t.key),
+                            name: name.clone(),
+                            stream: Some(stream),
+                        }));
+                    }
+                    Err(e) => debug!("direct try to {}: {e}", t.addr),
+                }
+            }
+            // Wake for the next try.
+            let wait = next_direct
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(1), DISCOVER_POLL);
+            sock.set_read_timeout(Some(wait))?;
+        } else if direct.is_some() {
+            sock.set_read_timeout(Some(DISCOVER_POLL))?;
+        }
         if first
             .as_ref()
             .is_some_and(|(_, seen)| seen.elapsed() >= NEW_PC_AFTER)
@@ -105,6 +168,7 @@ pub fn discover(
                     addr: SocketAddr::new(from.ip(), b.tcp_port),
                     key: Some(b.public_key),
                     name: b.name,
+                    stream: None,
                 };
                 if let Some(p) = known.iter().find(|p| p.key == b.public_key) {
                     info!(
@@ -302,13 +366,16 @@ impl<E: Into<crate::Error>> From<E> for ConnectError {
 /// Connect to `pc`, handshake, pair if needed (`pairing(code)` is called when the PC asks the
 /// user; the user accepts there), and wait for `Welcome`.
 pub fn connect(
-    pc: &Pc,
+    pc: &mut Pc,
     store: &Store,
     keys: &Keypair,
     stop: &AtomicBool,
     pairing: &mut dyn FnMut(u16),
 ) -> Result<Session, ConnectError> {
-    let mut tcp = TcpStream::connect_timeout(&pc.addr, Duration::from_secs(3))?;
+    let mut tcp = match pc.stream.take() {
+        Some(s) => s,
+        None => TcpStream::connect_timeout(&pc.addr, Duration::from_secs(3))?,
+    };
     tcp.set_nodelay(true)?;
     // A send must never block for long: the window thread sends touch on this socket, and a
     // PC that went to sleep acknowledges nothing.

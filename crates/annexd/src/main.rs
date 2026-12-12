@@ -103,7 +103,7 @@ async fn serve() -> Result<()> {
         .await
         .map_err(|e| format!("listen on {addr}: {e}"))?;
     info!(%addr, "annexd listening");
-    tokio::spawn(beacon::run(BIND_ADDR, CONTROL_PORT, public));
+    let beacon = tokio::spawn(beacon::run(BIND_ADDR, CONTROL_PORT, public));
 
     let mut sessions = JoinSet::new();
     let signal = loop {
@@ -131,6 +131,11 @@ async fn serve() -> Result<()> {
         }
     };
     info!("stopping ({signal})");
+    // Refuse new connections at once: a viewer trying again while the sessions end would
+    // otherwise be accepted by the kernel and then reset.
+    drop(listener);
+    // Nor announce a PC that is going away (a viewer found it and was refused).
+    beacon.abort();
     let _ = stop_tx.send(true);
     let drained = async { while sessions.join_next().await.is_some() {} };
     if tokio::time::timeout(STOP_GRACE, drained).await.is_err() {

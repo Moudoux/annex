@@ -242,9 +242,30 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<std::thread::J
     Ok(std::thread::Builder::new().name(name.into()).spawn(f)?)
 }
 
+/// SIGTERM (session end, `kill`) and SIGINT (Ctrl+C over SSH) quit like closing the window:
+/// Bye to annexd, the session summary. Blocked in every thread (set before any is spawned)
+/// and taken by one that waits for them, so no blocking call sees EINTR.
+fn quit_on_signals(shared: &Arc<Shared>) -> Result<()> {
+    use nix::sys::signal::{SigSet, Signal};
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGTERM);
+    set.add(Signal::SIGINT);
+    set.thread_block()?;
+    let shared = shared.clone();
+    // Never joined: it waits until a signal comes, or the process ends.
+    spawn("signals", move || {
+        if let Ok(sig) = set.wait() {
+            info!("{sig}: quitting");
+            shared.stop.store(true, Ordering::Release);
+        }
+    })?;
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let args = parse_args()?;
     let shared = Arc::new(Shared::default());
+    quit_on_signals(&shared)?;
     // The window first: without a compositor that can show the video there's no point.
     let display = if args.headless {
         None

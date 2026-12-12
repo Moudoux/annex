@@ -284,8 +284,9 @@ struct App {
     /// Launch and reconnect timing (logged once each).
     first_screen_logged: bool,
     first_frame_logged: bool,
-    /// When video gave way to a status screen (the stream was lost), us.
-    lost_at: Option<u64>,
+    /// When video gave way to a status screen (the stream was lost), us, and the session
+    /// lost: a frame of it still presented after that isn't the video coming back.
+    lost_at: Option<(u64, u64)>,
     /// The default dmabuf feedback's verdict, once received.
     feedback: Option<Result<(), String>>,
     configured: bool,
@@ -714,7 +715,8 @@ impl App {
             // From video: drop what hasn't been shown. The buffer on screen comes back with
             // its wl_buffer.release once the screen replaces it.
             if self.current.is_some() {
-                self.lost_at = Some(now_us());
+                let session = self.shown_frame.map_or(0, |(s, _)| s);
+                self.lost_at = Some((now_us(), session));
             }
             if let Some(f) = self.mailbox.take() {
                 self.shared.release(f.buffer);
@@ -1218,7 +1220,10 @@ impl PresentationTimeHandler for App {
                 "launch: first frame shown {:.0} ms after the process started",
                 crate::clock::since_launch_ms(t)
             );
-        } else if let Some(lost) = self.lost_at.take() {
+        } else if let Some((lost, _)) = self
+            .lost_at
+            .take_if(|(_, lost_session)| c.frame.session > *lost_session)
+        {
             info!(
                 "reconnect: video back {:.0} ms after the stream was lost",
                 t.saturating_sub(lost) as f64 / 1000.0
