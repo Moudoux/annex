@@ -1,7 +1,7 @@
 # Next session
 
 Updated 2026-12-12 ~12:00: **circles only for taps and touch starts** (pinned at the down point, fade once the
-finger moves > 10 px; uncommitted): drags now 0-2 events per 10 s (old circles 16.5-28), rtshell 14 % (old 20 %);
+finger moves > 10 px; committed as `6a6c1db`): drags now 0-2 events per 10 s (old circles 16.5-28), rtshell 14 % (old 20 %);
 bare circle commits are the default (circle 24 ms after a tap). Next: M3 step 4 (handoff below). Before that:
 
 Updated 2026-12-12 ~10:15: **M3 step 3 built and step 4 measured, committed as `c27878a`** (not pushed): rtshell edge
@@ -26,11 +26,12 @@ desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
 
-**Handoff 2026-12-12 ~12:00: circles for taps only done (uncommitted), next M3 step 4.**
-State: `c27878a` (step 3) committed, not pushed. Uncommitted: the circle rule (`circles.rs` `Tracker`, 5 new tests;
+**Handoff 2026-12-12 ~12:00: circles for taps only done (committed as `6a6c1db`), next M3 step 4.**
+State: `c27878a` (step 3) and `6a6c1db` (taps-only circles) committed, not pushed; tree clean. `6a6c1db` has the circle rule (`circles.rs` `Tracker`, 5 new tests;
 `display.rs` slots keyed by circle, tracker fed by the wl_touch handlers; `touch.rs` `active()` now test-only),
-bare circle commits as the default (`ANNEX_CIRCLE_COMMIT=fold` = the old folding, debug), `tap.script`,
-`drag-run.sh` `SCRIPT=`, `series.sh` (fold run now explicit), CLAUDE.md, PLAN 4.4/7, this file.
+bare circle commits as the default (`ANNEX_CIRCLE_COMMIT=fold` = the old folding, debug),
+CLAUDE.md, PLAN 4.4/7, this file. In `scratch/` (gitignored, not in git): `tap.script`, `drag-run.sh` `SCRIPT=`,
+`series.sh` (fold run now explicit).
 - Next: **M3 step 4** per PLAN 7 (status screens, reconnect after annexd restart / PC sleep, `.desktop`).
 - Open, lower priority: the mailbox's latency state decides most of the video events (below: runs sitting at
   ~40-43 ms capture->shown get 10-24 events per 10 s, runs at a steady 46-58 ms 0-4, circles or not); today's
