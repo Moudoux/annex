@@ -19,7 +19,17 @@
 //!   vblank late). Every frame's fate (shown at which vblank, replaced/dropped, discarded)
 //!   goes into the statistics and, with `--trace FILE`, one CSV line per frame (`annex
 //!   --replay` input).
-//! - Idle inhibit while the window exists; `wp_presentation` feedback for every commit.
+//! - Status screens (M3 step 4, [`crate::status`]): while there's no video, the connection
+//!   thread sends `ToDisplay::Status` and the window shows that screen in an XRGB8888 SHM
+//!   buffer (drawn once per screen, two buffers at most; rtshell composites it). `Video(n)`
+//!   then lets frames of session `n` through; the first one committed replaces the screen
+//!   (the video is back in direct scanout) and the SHM pool is freed once it is presented.
+//!   Frames of any other session are dropped. A tap on a screen that offers it sets
+//!   [`Shared::retry`]. Touch goes to the PC only while video is shown.
+//! - Idle inhibit while video or a screen someone is looking at (pairing, connected) shows;
+//!   searching lets the screen blank. `wp_presentation` feedback for every commit; the first
+//!   screen and frame after launch, and the first frame after a lost stream, are logged with
+//!   their times.
 //! - Touch (M3 step 3): `wl_touch` -> [`crate::touch::Touches`] -> `Message::Touch` on the
 //!   control channel. sctk hands over a whole `wl_touch.frame` inside one dispatch but has no
 //!   frame callback, so the frame is sent from a calloop idle callback queued by its first
@@ -82,6 +92,7 @@ use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
 use smithay_client_toolkit::shm::raw::RawPool;
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::subcompositor::SubcompositorState;
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
@@ -92,6 +103,8 @@ use crate::clock::now_us;
 use crate::decode::Layout;
 use crate::decode::worker::DisplayTx;
 use crate::pacing::{FrameIn, Present};
+use crate::status::Screen;
+use crate::status::font::Canvas;
 use crate::touch::Touches;
 use crate::{Result, Shared};
 
@@ -118,11 +131,17 @@ pub enum ToDisplay {
     },
     /// A decoded picture in capture buffer `buffer`, held for the display.
     Frame(Frame),
+    /// Show this status screen (no video until `Video`).
+    Status(Screen),
+    /// Frames of this session may be shown.
+    Video(u64),
 }
 
 /// A decoded picture and its timeline (local CLOCK_MONOTONIC, us).
 #[derive(Debug, Clone, Copy)]
 pub struct Frame {
+    /// The session it belongs to.
+    pub session: u64,
     pub buffer: usize,
     pub frame: u32,
     /// Capture time on the PC's clock.
@@ -131,6 +150,13 @@ pub struct Frame {
     pub capture_us: Option<u64>,
     pub ready_us: u64,
     pub decoded_us: u64,
+}
+
+impl Frame {
+    /// Order across sessions: frame numbers start again in each session.
+    fn key(&self) -> (u64, u32) {
+        (self.session, self.frame)
+    }
 }
 
 /// Display statistics per period; the main thread takes them for its report.
@@ -197,6 +223,13 @@ struct CircleLayer {
     tracker: circles::Tracker,
 }
 
+/// The status screens' SHM buffers (full window size, XRGB8888).
+struct StatusLayer {
+    pool: SlotPool,
+    /// At most two: one may still be on screen while the next is drawn.
+    buffers: Vec<Buffer>,
+}
+
 /// User data for objects whose events (if any) we ignore.
 struct Noop;
 
@@ -236,7 +269,23 @@ struct App {
     /// `ANNEX_CIRCLE_COMMIT=fold` (debug): circle changes wait for the next video commit.
     circle_fold: bool,
     window: Window,
-    _inhibitor: Option<ZwpIdleInhibitorV1>,
+    inhibit: Option<ZwpIdleInhibitManagerV1>,
+    inhibitor: Option<ZwpIdleInhibitorV1>,
+    /// The status screen wanted (`None`: video).
+    screen: Option<Screen>,
+    /// The screen's pixels; freed once video is presented.
+    status: Option<StatusLayer>,
+    /// The session whose frames may be shown.
+    accept: Option<u64>,
+    /// The first status commit, waiting for its frame callback (commit time, us). rtshell
+    /// sends no presentation feedback for a new window's static content (it takes feedback
+    /// only in a later render), so its render (the callback) stands in for "shown".
+    first_screen_commit: Option<u64>,
+    /// Launch and reconnect timing (logged once each).
+    first_screen_logged: bool,
+    first_frame_logged: bool,
+    /// When video gave way to a status screen (the stream was lost), us.
+    lost_at: Option<u64>,
     /// The default dmabuf feedback's verdict, once received.
     feedback: Option<Result<(), String>>,
     configured: bool,
@@ -266,7 +315,7 @@ struct App {
     /// The video frame on the surface now (attached by the last video commit).
     current: Option<Committed>,
     /// The newest frame counted as shown.
-    shown_frame: Option<u32>,
+    shown_frame: Option<(u64, u32)>,
     /// (vblank sequence, PC capture time) of the last frame shown.
     last_shown: Option<(u64, u64)>,
     stats: DisplayStats,
@@ -320,8 +369,8 @@ impl Display {
         } else {
             None
         };
-        let inhibitor = match globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, Noop) {
-            Ok(m) => Some(m.create_inhibitor(window.wl_surface(), &qh, Noop)),
+        let inhibit = match globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, Noop) {
+            Ok(m) => Some(m),
             Err(e) => {
                 warn!("no idle inhibit ({e}): the screen may blank");
                 None
@@ -366,7 +415,15 @@ impl Display {
             circle_timer: false,
             circle_fold: std::env::var("ANNEX_CIRCLE_COMMIT").is_ok_and(|v| v == "fold"),
             window,
-            _inhibitor: inhibitor,
+            inhibit,
+            inhibitor: None,
+            screen: None,
+            status: None,
+            accept: None,
+            first_screen_commit: None,
+            first_screen_logged: false,
+            first_frame_logged: false,
+            lost_at: None,
             feedback: None,
             configured: false,
             size: (0, 0),
@@ -417,8 +474,10 @@ impl Display {
             && !shared.stop.load(Ordering::Acquire)
             && deadline.is_none_or(|d| Instant::now() < d)
         {
+            // Status screens are static: wake less often (the stop flag is all there is to see).
+            let wait = if self.app.screen.is_some() { 250 } else { 50 };
             self.event_loop
-                .dispatch(Some(Duration::from_millis(50)), &mut self.app)?;
+                .dispatch(Some(Duration::from_millis(wait)), &mut self.app)?;
             if Instant::now() >= next {
                 next += every;
                 self.app.expire_feedback();
@@ -447,6 +506,12 @@ impl App {
     fn message(&mut self, m: ToDisplay) {
         match m {
             ToDisplay::Buffers { layout, planes } => self.create_buffers(layout, planes),
+            ToDisplay::Status(screen) => self.show_status(screen),
+            ToDisplay::Video(session) => self.accept = Some(session),
+            ToDisplay::Frame(f) if self.accept != Some(f.session) => {
+                // Another session's (or one ended): never shown.
+                self.shared.release(f.buffer);
+            }
             ToDisplay::Frame(f) => {
                 self.stats.received += 1;
                 if let Some(p) = self.policy.as_mut() {
@@ -604,6 +669,10 @@ impl App {
     }
 
     fn attach_commit(&mut self, f: Frame, planned: Option<i64>) {
+        if self.screen.take().is_some() {
+            info!("display: video replaces the status screen");
+            self.update_inhibit();
+        }
         let surface = self.window.wl_surface().clone();
         surface.attach(Some(&self.buffers[f.buffer]), 0, 0);
         surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
@@ -625,6 +694,146 @@ impl App {
             Err(e) => warn!("presentation feedback: {e}"),
         }
         surface.commit();
+    }
+
+    /// Go to (or stay on) a status screen: no video until the next `Video`.
+    fn show_status(&mut self, screen: Screen) {
+        self.accept = None;
+        if self.screen.is_none() {
+            // From video: drop what hasn't been shown. The buffer on screen comes back with
+            // its wl_buffer.release once the screen replaces it.
+            if self.current.is_some() {
+                self.lost_at = Some(now_us());
+            }
+            if let Some(f) = self.mailbox.take() {
+                self.shared.release(f.buffer);
+                self.trace(&f, None, None, None, "replaced");
+            }
+            for (_, f) in std::mem::take(&mut self.waiting) {
+                self.shared.release(f.buffer);
+            }
+        } else if self.screen.as_ref() == Some(&screen) {
+            return;
+        }
+        self.screen = Some(screen);
+        self.update_inhibit();
+        self.draw_status();
+    }
+
+    /// Draw the wanted screen into a free SHM buffer and commit it.
+    fn draw_status(&mut self) {
+        let Some(screen) = self.screen.clone() else {
+            return;
+        };
+        if !self.configured {
+            return; // drawn on configure
+        }
+        let (w, h) = if self.size.0 > 0 && self.size.1 > 0 {
+            self.size
+        } else {
+            (1366, 768)
+        };
+        let stride = w * 4;
+        if self.status.is_none() {
+            match SlotPool::new((stride * h) as usize, &self.shm) {
+                Ok(pool) => {
+                    self.status = Some(StatusLayer {
+                        pool,
+                        buffers: Vec::new(),
+                    })
+                }
+                Err(e) => {
+                    warn!("status screen: {e}");
+                    return;
+                }
+            }
+        }
+        let layer = self.status.as_mut().expect("created above");
+        // A free buffer of the right size, else a new one (at most two).
+        layer
+            .buffers
+            .retain(|b| b.height() == h && b.stride() == stride);
+        let idx = match layer
+            .buffers
+            .iter()
+            .position(|b| b.canvas(&mut layer.pool).is_some())
+        {
+            Some(i) => i,
+            None if layer.buffers.len() < 2 => {
+                match layer
+                    .pool
+                    .create_buffer(w, h, stride, wl_shm::Format::Xrgb8888)
+                {
+                    Ok((b, _)) => {
+                        layer.buffers.push(b);
+                        layer.buffers.len() - 1
+                    }
+                    Err(e) => {
+                        warn!("status screen buffer: {e}");
+                        return;
+                    }
+                }
+            }
+            None => {
+                // Both still held by rtshell: try again shortly.
+                let r = self.handle.insert_source(
+                    Timer::from_duration(Duration::from_millis(16)),
+                    |_, _, app: &mut App| {
+                        app.draw_status();
+                        TimeoutAction::Drop
+                    },
+                );
+                if let Err(e) = r {
+                    warn!("status timer: {e}");
+                }
+                return;
+            }
+        };
+        let t0 = now_us();
+        let buffer = &layer.buffers[idx];
+        let Some(data) = buffer.canvas(&mut layer.pool) else {
+            return;
+        };
+        screen.draw(&mut Canvas {
+            data,
+            width: w,
+            height: h,
+            stride: stride as usize,
+        });
+        let drawn_us = now_us() - t0;
+        let surface = self.window.wl_surface().clone();
+        if let Err(e) = buffer.attach_to(&surface) {
+            warn!("status screen attach: {e}");
+            return;
+        }
+        surface.damage_buffer(0, 0, w, h);
+        self.current = None;
+        if !self.first_screen_logged {
+            // Every commit until the first callback (a configure can supersede the first).
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+            self.first_screen_commit = Some(now_us());
+        }
+        surface.commit();
+        debug!("status screen drawn in {:.1} ms", drawn_us as f64 / 1000.0);
+    }
+
+    /// Hold the screen on while video or a screen someone is looking at shows.
+    fn update_inhibit(&mut self) {
+        let want = self.screen.as_ref().is_none_or(Screen::keeps_screen_on);
+        match (want, self.inhibitor.is_some()) {
+            (true, false) => {
+                if let Some(m) = &self.inhibit {
+                    self.inhibitor =
+                        Some(m.create_inhibitor(self.window.wl_surface(), &self.qh, Noop));
+                }
+            }
+            (false, true) => {
+                if let Some(i) = self.inhibitor.take() {
+                    i.destroy();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Bring the circles in line with the tracker (and the fades with the clock); the change
@@ -710,7 +919,7 @@ impl App {
         let surface = self.window.wl_surface().clone();
         let carry = self
             .current
-            .filter(|c| self.shown_frame.is_none_or(|s| s < c.frame.frame));
+            .filter(|c| self.shown_frame.is_none_or(|s| s < c.frame.key()));
         if event_us.is_some() || carry.is_some() {
             match self.presentation.feedback(&surface, &self.qh) {
                 Ok(fb) => {
@@ -738,7 +947,8 @@ impl App {
             app.touch_flush = false;
             let event_us = app.touch_event_us.take();
             let frames = app.touches.take_frames();
-            if let Some(control) = app.shared.control.get() {
+            let control = app.shared.control.lock().unwrap().clone();
+            if let Some(control) = control.filter(|_| app.screen.is_none()) {
                 for contacts in frames {
                     app.stats.touch_frames += 1;
                     debug!(?contacts, "touch");
@@ -984,10 +1194,25 @@ impl PresentationTimeHandler for App {
         else {
             return;
         };
-        if self.shown_frame.is_some_and(|s| s >= c.frame.frame) {
+        if self.shown_frame.is_some_and(|s| s >= c.frame.key()) {
             return; // counted with an earlier carrier
         }
-        self.shown_frame = Some(c.frame.frame);
+        self.shown_frame = Some(c.frame.key());
+        if self.screen.is_none() && self.status.take().is_some() {
+            debug!("display: status screen buffers freed");
+        }
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            info!(
+                "launch: first frame shown {:.0} ms after the process started",
+                crate::clock::since_launch_ms(t)
+            );
+        } else if let Some(lost) = self.lost_at.take() {
+            info!(
+                "reconnect: video back {:.0} ms after the stream was lost",
+                t.saturating_sub(lost) as f64 / 1000.0
+            );
+        }
         let s = &mut self.stats;
         s.shown += 1;
         s.refresh_ns = refresh;
@@ -1038,12 +1263,12 @@ impl PresentationTimeHandler for App {
         else {
             return;
         };
-        let f = c.frame.frame;
+        let f = c.frame.key();
         let carried_on = self
             .in_flight
             .values()
             .chain(self.carried.values())
-            .any(|o| o.frame.frame == f);
+            .any(|o| o.frame.key() == f);
         if !carried_on && self.shown_frame.is_none_or(|s| s < f) {
             self.stats.discarded += 1;
             self.trace(&c.frame, Some(c.committed_us), None, c.planned, "discarded");
@@ -1069,6 +1294,15 @@ impl CompositorHandler for App {
     ) {
     }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        if let Some(commit) = self.first_screen_commit.take() {
+            self.first_screen_logged = true;
+            let now = now_us();
+            info!(
+                "launch: first screen rendered {:.0} ms after the process started (commit->callback {:.1} ms)",
+                crate::clock::since_launch_ms(now),
+                now.saturating_sub(commit) as f64 / 1000.0
+            );
+        }
         self.frame_pending = false;
         self.commit_mailbox();
     }
@@ -1129,7 +1363,14 @@ impl WindowHandler for App {
         }
         if !self.configured {
             self.configured = true;
-            self.commit_mailbox();
+            self.update_inhibit();
+            if self.screen.is_some() {
+                self.draw_status();
+            } else {
+                self.commit_mailbox();
+            }
+        } else if self.screen.is_some() {
+            self.draw_status();
         } else {
             // rtshell shows the window (and sends frame callbacks) only once a commit follows
             // the ack of its configure (the "activated" one after the first buffer).
@@ -1207,6 +1448,9 @@ impl TouchHandler for App {
         // touch circles take no input).
         if &surface != self.window.wl_surface() {
             return;
+        }
+        if self.screen.as_ref().is_some_and(Screen::tap_retries) {
+            self.shared.retry.store(true, Ordering::Release);
         }
         self.touches.down(id, position);
         if let Some(c) = self.circles.as_mut() {

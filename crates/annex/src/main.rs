@@ -15,14 +15,20 @@
 //! - `annex --replay TRACE [--playout-ms D] [--margin-ms M]`: the playout scheduler on a
 //!   recorded trace, offline ([`replay`]).
 //!
-//! Threads: main (Wayland window and statistics; headless: statistics), `control` (Pong,
-//! Bye), `receive` (UDP, decrypt, reassembly, NACK, keyframe requests), `decode` (tegra_vde).
-//! Plain threads and calloop, no async runtime.
+//! Threads: main (Wayland window and status screens; headless: statistics), `connection`
+//! (discovery, pairing, reconnects: [`connection`]), per session `control` (Pong, Bye) and
+//! `receive` (UDP, decrypt, reassembly, NACK, keyframe requests), `decode` (tegra_vde, for
+//! the whole run), `stats`. Plain threads and calloop, no async runtime.
+//!
+//! Logs go to stderr; started from rtshell's Home (stderr is rtshell's log file, not a
+//! terminal, and not over SSH) to the journal, without the 5-second statistics unless
+//! `ANNEX_LOG` asks for them (target `annex::stats`).
 //! Key store: `~/.local/state/annex/` (`ANNEX_STATE_DIR` to act as a new device).
 
 mod bench;
 mod circles;
 mod clock;
+mod connection;
 mod decode;
 mod display;
 mod fifo;
@@ -30,17 +36,18 @@ mod net;
 mod pacing;
 mod replay;
 mod stats;
+mod status;
 mod touch;
 mod verify;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use annex_keys::Store;
-use annex_proto::control::{ByeReason, Message};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use decode::worker::DecodeStats;
 use display::{Display, DisplayStats};
@@ -70,8 +77,12 @@ pub struct Shared {
     pub held: Mutex<u32>,
     /// Signalled when the display lets go of a buffer.
     pub released: Condvar,
-    /// The control channel once connected (the window sends touch frames on it).
-    pub control: OnceLock<net::Control>,
+    /// The control channel while a session runs (the window sends touch frames on it).
+    pub control: Mutex<Option<net::Control>>,
+    /// The current session's number (annex's own count from 1; frames carry it).
+    pub session: AtomicU64,
+    /// A tap on a status screen that offers to try again (Rejected).
+    pub retry: AtomicBool,
 }
 
 impl Shared {
@@ -176,13 +187,36 @@ fn parse_args() -> Result<Args> {
     Ok(args)
 }
 
+/// Started from rtshell's Home rather than a terminal or SSH: log to the journal.
+fn log_to_journal() -> bool {
+    use std::io::IsTerminal;
+    !std::io::stderr().is_terminal() && std::env::var_os("SSH_CONNECTION").is_none()
+}
+
+fn init_logging() {
+    use tracing_subscriber::prelude::*;
+    let env = tracing_subscriber::EnvFilter::try_from_env("ANNEX_LOG").ok();
+    if log_to_journal()
+        && let Ok(journald) = tracing_journald::layer()
+    {
+        let filter =
+            env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info,annex::stats=off"));
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(journald.with_syslog_identifier("annex".into()))
+            .init();
+    } else {
+        let filter = env.unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().with_target(false))
+            .init();
+    }
+}
+
 fn main() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("ANNEX_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    clock::mark_launch();
+    init_logging();
     if let Err(e) = run() {
         error!("{e}");
         std::process::exit(1);
@@ -233,53 +267,13 @@ fn run() -> Result<()> {
     let keys = store
         .keypair()
         .map_err(|e| format!("static key in {}: {e}", store.dir().display()))?;
-    let s = net::connect(&store, &keys)?;
-    let control = s.control.clone();
-    let _ = shared.control.set(control.clone());
-    let (mut tcp, mut frames, mut opener) = s.reader;
-    let tcp_probe = tcp.try_clone()?;
-    let tcp_stats = tcp.try_clone()?;
-
-    let control_thread = {
-        let shared = shared.clone();
-        let link = s.link.clone();
-        spawn("control", move || {
-            loop {
-                let msg = match frames.next(&mut tcp) {
-                    Ok(Some(b)) => opener.open(&link, &b).map_err(Error::from),
-                    Ok(None) => Err("annexd silent for 3 s".into()),
-                    Err(e) => Err(e),
-                };
-                match msg {
-                    Ok(Message::Pong { t_us, pc_us }) => {
-                        shared
-                            .clock
-                            .lock()
-                            .unwrap()
-                            .pong(t_us, pc_us, clock::now_us());
-                    }
-                    Ok(Message::Bye { reason }) => {
-                        info!("annexd said bye: {reason:?}");
-                        break;
-                    }
-                    Ok(other) => warn!("unexpected message: {other:?}"),
-                    Err(e) => {
-                        if !shared.stop.load(Ordering::Acquire) {
-                            warn!("control channel: {e}");
-                        }
-                        break;
-                    }
-                }
-            }
-            shared.stop.store(true, Ordering::Release);
-        })?
-    };
 
     let (display, display_tx) = display.unzip();
     let (tx, rx) = std::sync::mpsc::sync_channel(DECODE_QUEUE);
     let decode_thread = {
         let shared = shared.clone();
         let verify = args.verify.clone();
+        let display_tx = display_tx.clone();
         spawn("decode", move || {
             if let Err(e) = decode::worker::run(rx, &shared, verify, display_tx) {
                 error!("decode: {e}");
@@ -287,21 +281,18 @@ fn run() -> Result<()> {
             shared.stop.store(true, Ordering::Release);
         })?
     };
-    let receive_thread = {
+    let connection_thread = {
         let shared = shared.clone();
-        let (udp, session, link, control) = (s.udp, s.session, s.link, s.control);
-        spawn("receive", move || {
-            if let Err(e) = net::receive::run(udp, session, link, control, tcp_probe, &shared, tx) {
-                error!("receive: {e}");
-            }
-            shared.stop.store(true, Ordering::Release);
+        spawn("connection", move || {
+            let mut ui = connection::Ui::new(display_tx);
+            connection::run(&store, &keys, &shared, tx, &mut ui);
         })?
     };
 
     let deadline = args
         .seconds
         .map(|s| Instant::now() + Duration::from_secs(s));
-    let mut reporter = Reporter::new(tcp_stats);
+    let mut reporter = Reporter::new();
     if let Some(display) = display {
         // The report reads /proc (ms on the A9): its own thread, off the display's timers.
         let (stats_tx, stats_rx) = std::sync::mpsc::channel::<DisplayStats>();
@@ -333,13 +324,9 @@ fn run() -> Result<()> {
     }
     shared.stop.store(true, Ordering::Release);
     shared.released.notify_all();
-    control.send(Message::Bye {
-        reason: ByeReason::Normal,
-    });
-    let _ = receive_thread.join();
+    // The connection thread says Bye to annexd and ends the session's threads.
+    let _ = connection_thread.join();
     let _ = decode_thread.join();
-    // The control thread ends when annexd closes the connection after our Bye.
-    let _ = control_thread;
     Ok(())
 }
 
@@ -350,21 +337,19 @@ struct Reporter {
     threads: stats::ThreadCpu,
     system: stats::SystemCpu,
     rtshell: stats::ProcessCpu,
-    tcp: std::net::TcpStream,
-    tcp_retrans: u32,
+    /// (session, total TCP retransmits at the last report).
+    tcp_retrans: Option<(u64, u32)>,
 }
 
 impl Reporter {
-    fn new(tcp: std::net::TcpStream) -> Self {
-        let tcp_retrans = stats::tcp_info(&tcp).map_or(0, |t| t.total_retrans);
+    fn new() -> Self {
         Self {
             last: Counters::default(),
             since: Instant::now(),
             threads: stats::ThreadCpu::new(),
             system: stats::SystemCpu::new(),
             rtshell: stats::ProcessCpu::new(&["rtshell-annex", "rtshell"]),
-            tcp,
-            tcp_retrans,
+            tcp_retrans: None,
         }
     }
 
@@ -377,63 +362,78 @@ impl Reporter {
             g.max_gap_us = 0;
             c
         };
+        // Counters start at zero in each session.
+        if c.session != self.last.session {
+            self.last = Counters {
+                session: c.session,
+                ..Default::default()
+            };
+        }
+        let control = shared.control.lock().unwrap().clone();
+        let streaming = control.is_some();
         let mut d = std::mem::take(&mut *shared.dec.lock().unwrap());
         let (r, lr, n, ln) = (c.reasm, self.last.reasm, c.nack, self.last.nack);
         let (rtt, last_rtt, offset) = {
             let k = shared.clock.lock().unwrap();
             (k.rtt(), k.last_rtt(), k.offset())
         };
-        info!(
-            "{:.1} fps decoded ({} delivered); frames lost {} skipped {} (decoder {}, queue full {}) keyframes {} \
-             requested {}; decode errors {}; datagrams {} dup {} late {} unauthenticated {} replayed {}",
-            d.decoded as f64 / secs,
-            r.delivered - lr.delivered,
-            r.lost - lr.lost,
-            r.skipped - lr.skipped,
-            d.skipped,
-            c.queue_full - self.last.queue_full,
-            r.keyframes - lr.keyframes,
-            c.keyframe_requests - self.last.keyframe_requests,
-            d.errors,
-            r.packets - lr.packets,
-            r.duplicates - lr.duplicates,
-            r.late - lr.late,
-            c.unauthenticated - self.last.unauthenticated,
-            c.replayed - self.last.replayed,
-        );
-        info!(
-            "nacks {}: datagrams missing {} retried {} recovered {} abandoned {} (outages {}); bursts {}; frames repaired {}; \
-             rtt median {} last {} ms; clock offset {} us; longest datagram gap {} ms, gaps > 50 ms {}",
-            c.nacks_sent - self.last.nacks_sent,
-            n.missing - ln.missing,
-            n.retries - ln.retries,
-            n.recovered - ln.recovered,
-            n.abandoned - ln.abandoned,
-            n.outages - ln.outages,
-            c.bursts - self.last.bursts,
-            r.repaired - lr.repaired,
-            rtt.map_or("?".into(), |v| ms(v as u32)),
-            last_rtt.map_or("?".into(), |v| ms(v as u32)),
-            offset.map_or("?".into(), |v| v.to_string()),
-            ms(c.max_gap_us as u32),
-            c.stalls - self.last.stalls,
-        );
-        info!(
-            "latency ms: capture->ready p50 {} p99 {}; capture->decoded p50 {} p99 {} max {}; repaired p50 {} p99 {}; \
-             hw decode p50 {} p99 {} max {}",
-            ms(pct(&mut d.ready_us, 50)),
-            ms(pct(&mut d.ready_us, 99)),
-            ms(pct(&mut d.decoded_us, 50)),
-            ms(pct(&mut d.decoded_us, 99)),
-            ms(pct(&mut d.decoded_us, 100)),
-            ms(pct(&mut d.repaired_us, 50)),
-            ms(pct(&mut d.repaired_us, 99)),
-            ms(pct(&mut d.hw_us, 50)),
-            ms(pct(&mut d.hw_us, 99)),
-            ms(pct(&mut d.hw_us, 100)),
-        );
-        if let Some(mut v) = display {
+        if streaming {
             info!(
+                target: "annex::stats",
+                "{:.1} fps decoded ({} delivered); frames lost {} skipped {} (decoder {}, queue full {}) keyframes {} \
+                 requested {}; decode errors {}; datagrams {} dup {} late {} unauthenticated {} replayed {}",
+                d.decoded as f64 / secs,
+                r.delivered - lr.delivered,
+                r.lost - lr.lost,
+                r.skipped - lr.skipped,
+                d.skipped,
+                c.queue_full - self.last.queue_full,
+                r.keyframes - lr.keyframes,
+                c.keyframe_requests - self.last.keyframe_requests,
+                d.errors,
+                r.packets - lr.packets,
+                r.duplicates - lr.duplicates,
+                r.late - lr.late,
+                c.unauthenticated - self.last.unauthenticated,
+                c.replayed - self.last.replayed,
+            );
+            info!(
+                target: "annex::stats",
+                "nacks {}: datagrams missing {} retried {} recovered {} abandoned {} (outages {}); bursts {}; frames repaired {}; \
+                 rtt median {} last {} ms; clock offset {} us; longest datagram gap {} ms, gaps > 50 ms {}",
+                c.nacks_sent - self.last.nacks_sent,
+                n.missing - ln.missing,
+                n.retries - ln.retries,
+                n.recovered - ln.recovered,
+                n.abandoned - ln.abandoned,
+                n.outages - ln.outages,
+                c.bursts - self.last.bursts,
+                r.repaired - lr.repaired,
+                rtt.map_or("?".into(), |v| ms(v as u32)),
+                last_rtt.map_or("?".into(), |v| ms(v as u32)),
+                offset.map_or("?".into(), |v| v.to_string()),
+                ms(c.max_gap_us as u32),
+                c.stalls - self.last.stalls,
+            );
+            info!(
+                target: "annex::stats",
+                "latency ms: capture->ready p50 {} p99 {}; capture->decoded p50 {} p99 {} max {}; repaired p50 {} p99 {}; \
+                 hw decode p50 {} p99 {} max {}",
+                ms(pct(&mut d.ready_us, 50)),
+                ms(pct(&mut d.ready_us, 99)),
+                ms(pct(&mut d.decoded_us, 50)),
+                ms(pct(&mut d.decoded_us, 99)),
+                ms(pct(&mut d.decoded_us, 100)),
+                ms(pct(&mut d.repaired_us, 50)),
+                ms(pct(&mut d.repaired_us, 99)),
+                ms(pct(&mut d.hw_us, 50)),
+                ms(pct(&mut d.hw_us, 99)),
+                ms(pct(&mut d.hw_us, 100)),
+            );
+        }
+        if let Some(mut v) = display.filter(|_| streaming) {
+            info!(
+                target: "annex::stats",
                 "display: {:.1} fps shown ({} decoded); skips {} (dropped {} discarded {}) repeats {}; \
                  capture->shown p50 {} p99 {} max {}; commit->shown p50 {} p99 {}; slipped {}; \
                  refresh {} ms; buffer waits {} ({} ms); lost feedback {}; held back {}",
@@ -475,7 +475,7 @@ impl Reporter {
                 );
             }
             if !v.policy.is_empty() {
-                info!("{}", v.policy);
+                info!(target: "annex::stats", "{}", v.policy);
             }
         }
         let (threads, total) = self.threads.sample();
@@ -489,21 +489,27 @@ impl Reporter {
             .sample()
             .map_or("?".into(), |p| format!("{p:.1}"));
         info!(
+            target: "annex::stats",
             "cpu % of one core: {} = {total:.1}; rtshell {rtshell}; system busy {sys_busy:.1} \
              (irq+softirq {irq:.1}); RSS {:.1} MB",
             per.join(", "),
             stats::rss_mb(),
         );
-        if let Some(t) = stats::tcp_info(&self.tcp) {
+        if let Some(t) = control.and_then(|c| c.tcp_info()) {
+            let before = match self.tcp_retrans {
+                Some((s, r)) if s == c.session => r,
+                _ => 0,
+            };
             info!(
+                target: "annex::stats",
                 "control TCP: retransmits {} (total {}), srtt {} ms, rto {} ms, unacked {}",
-                t.total_retrans.wrapping_sub(self.tcp_retrans),
+                t.total_retrans.wrapping_sub(before),
                 t.total_retrans,
                 ms(t.rtt_us),
                 ms(t.rto_us),
                 t.unacked
             );
-            self.tcp_retrans = t.total_retrans;
+            self.tcp_retrans = Some((c.session, t.total_retrans));
         }
         self.last = c;
     }

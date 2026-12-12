@@ -9,12 +9,13 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use annex_keys::{PublicKey, Store};
 use annex_proto::beacon::Beacon;
-use annex_proto::control::{self, Message};
+use annex_proto::control::{self, ByeReason, Message};
 use annex_proto::noise::{ControlOpener, ControlSealer, Initiator, Keypair, Link, handshake_frame};
 use annex_proto::{BEACON_PORT, CONTROL_PORT, PROTOCOL_VERSION};
 use nix::libc;
@@ -28,16 +29,28 @@ use crate::clock::now_us;
 const UDP_RCVBUF: i32 = 1 << 20;
 
 /// A PC found by discovery (or `ANNEX_PC`).
-struct Pc {
-    addr: SocketAddr,
+pub struct Pc {
+    pub addr: SocketAddr,
     /// The key from its beacon; the handshake must prove it.
     key: Option<PublicKey>,
-    name: String,
+    pub name: String,
 }
 
-/// Find annexd: `ANNEX_PC`, else beacons for up to 5 s. A PC we are paired with is taken at
-/// once; otherwise the first one seen, after 2 s (PLAN 4.1: normally there is one).
-fn discover(store: &Store) -> Result<Pc> {
+/// How often discovery looks at `stop` while no beacon comes.
+const DISCOVER_POLL: Duration = Duration::from_millis(250);
+/// With no paired PC in sight, a new PC is taken after seeing it this long (PLAN 4.1:
+/// normally there is one).
+const NEW_PC_AFTER: Duration = Duration::from_secs(2);
+
+/// Find annexd: `ANNEX_PC`, else wait for beacons until `stop` (then `None`). A PC we are
+/// paired with is taken at its first beacon; a new one after [`NEW_PC_AFTER`] if no paired one
+/// shows up. `slow` is called once if nothing is found within `slow_after`.
+pub fn discover(
+    store: &Store,
+    stop: &AtomicBool,
+    slow_after: Duration,
+    slow: &mut dyn FnMut(),
+) -> Result<Option<Pc>> {
     if let Ok(pc) = std::env::var("ANNEX_PC") {
         let with_port = if pc.contains(':') {
             pc.clone()
@@ -48,27 +61,42 @@ fn discover(store: &Store) -> Result<Pc> {
             .to_socket_addrs()?
             .next()
             .ok_or("ANNEX_PC: no address")?;
-        return Ok(Pc {
+        return Ok(Some(Pc {
             addr,
             key: None,
             name: pc,
-        });
+        }));
     }
     let known = store.peers()?;
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, BEACON_PORT))
         .map_err(|e| format!("listen for beacons on UDP {BEACON_PORT}: {e}"))?;
-    info!("looking for annexd (UDP {BEACON_PORT})");
+    sock.set_read_timeout(Some(DISCOVER_POLL))?;
+    debug!("looking for annexd (UDP {BEACON_PORT})");
     let mut buf = [0; 256];
     let t0 = Instant::now();
-    let mut first: Option<Pc> = None;
-    while t0.elapsed() < Duration::from_secs(5) {
-        if first.is_some() && t0.elapsed() >= Duration::from_secs(2) {
+    let mut slow_called = false;
+    let mut first: Option<(Pc, Instant)> = None;
+    while !stop.load(Ordering::Acquire) {
+        if first
+            .as_ref()
+            .is_some_and(|(_, seen)| seen.elapsed() >= NEW_PC_AFTER)
+        {
             break;
         }
-        sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        if !slow_called && t0.elapsed() >= slow_after {
+            slow_called = true;
+            slow();
+        }
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(r) => r,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
         match Beacon::decode(&buf[..n]) {
@@ -78,21 +106,32 @@ fn discover(store: &Store) -> Result<Pc> {
                     key: Some(b.public_key),
                     name: b.name,
                 };
-                if known.iter().any(|p| p.key == b.public_key) {
-                    info!("found paired PC \"{}\" at {}", pc.name, pc.addr);
-                    return Ok(pc);
+                if let Some(p) = known.iter().find(|p| p.key == b.public_key) {
+                    info!(
+                        "found paired PC \"{}\" at {} after {:.0} ms",
+                        pc.name,
+                        pc.addr,
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                    // The name the user saw when pairing, if the PC has none now.
+                    let name = if pc.name.is_empty() {
+                        p.name.clone()
+                    } else {
+                        pc.name
+                    };
+                    return Ok(Some(Pc { name, ..pc }));
                 }
                 if first.is_none() {
                     info!("found new PC \"{}\" at {}", pc.name, pc.addr);
-                    first = Some(pc);
+                    first = Some((pc, Instant::now()));
                 }
             }
             Err(e) => debug!(%from, "ignoring datagram on the beacon port: {e}"),
         }
     }
-    first.ok_or_else(|| {
-        "no annexd beacon within 5 s (is annexd running? set ANNEX_PC to skip discovery)".into()
-    })
+    Ok(first
+        .map(|(pc, _)| pc)
+        .filter(|_| !stop.load(Ordering::Acquire)))
 }
 
 fn read_body(r: &mut impl Read) -> Result<Vec<u8>> {
@@ -155,6 +194,16 @@ pub struct Control {
 }
 
 impl Control {
+    /// The control socket's TCP statistics.
+    pub fn tcp_info(&self) -> Option<crate::stats::Tcp> {
+        crate::stats::tcp_info(&self.tx.lock().unwrap().0)
+    }
+
+    /// Close the connection both ways (wakes a reader blocked on it).
+    pub fn shutdown(&self) {
+        let _ = self.tx.lock().unwrap().0.shutdown(std::net::Shutdown::Both);
+    }
+
     pub fn send(&self, m: Message) {
         let mut g = self.tx.lock().unwrap();
         let (tcp, sealer) = &mut *g;
@@ -163,7 +212,9 @@ impl Control {
             .map_err(crate::Error::from)
             .and_then(|f| Ok(tcp.write_all(&f)?));
         if let Err(e) = r {
+            // A frame may be half written: the channel is unusable, end the session.
             warn!("control send: {e}");
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -229,12 +280,39 @@ fn hostname() -> String {
         .unwrap_or_else(|| "annex".to_owned())
 }
 
-/// Discover annexd, connect, handshake, pair if needed (the code goes to the log; the user
-/// accepts on the PC), and wait for `Welcome`.
-pub fn connect(store: &Store, keys: &Keypair) -> Result<Session> {
-    let pc = discover(store)?;
+/// Why [`connect`] failed.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// annexd said `Bye(reason)`; `pairing`: how long after `PairPending` (if it came).
+    Refused {
+        reason: ByeReason,
+        pairing: Option<Duration>,
+    },
+    /// The app is stopping.
+    Stopped,
+    Other(crate::Error),
+}
+
+impl<E: Into<crate::Error>> From<E> for ConnectError {
+    fn from(e: E) -> Self {
+        ConnectError::Other(e.into())
+    }
+}
+
+/// Connect to `pc`, handshake, pair if needed (`pairing(code)` is called when the PC asks the
+/// user; the user accepts there), and wait for `Welcome`.
+pub fn connect(
+    pc: &Pc,
+    store: &Store,
+    keys: &Keypair,
+    stop: &AtomicBool,
+    pairing: &mut dyn FnMut(u16),
+) -> Result<Session, ConnectError> {
     let mut tcp = TcpStream::connect_timeout(&pc.addr, Duration::from_secs(3))?;
     tcp.set_nodelay(true)?;
+    // A send must never block for long: the window thread sends touch on this socket, and a
+    // PC that went to sleep acknowledges nothing.
+    tcp.set_write_timeout(Some(Duration::from_millis(500)))?;
     tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
     let t = Instant::now();
     let link = Arc::new(handshake(&mut tcp, keys).map_err(|e| format!("handshake: {e}"))?);
@@ -267,7 +345,8 @@ pub fn connect(store: &Store, keys: &Keypair) -> Result<Session> {
         &control,
         &mut opener,
         &link,
-        pc_known,
+        stop,
+        pairing,
     )?;
     if !pc_known {
         store.add_peer(link.remote_key(), &pc.name)?;
@@ -315,14 +394,19 @@ fn wait_welcome(
     control: &Control,
     opener: &mut ControlOpener,
     link: &Link,
-    pc_known: bool,
-) -> Result<u32> {
-    if !pc_known {
-        info!("new PC: pairing code {:04}", link.code());
-    }
+    stop: &AtomicBool,
+    pairing: &mut dyn FnMut(u16),
+) -> Result<u32, ConnectError> {
     tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
     let deadline = Instant::now() + Duration::from_secs(70);
+    let mut pending: Option<Instant> = None;
     while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            control.send(Message::Bye {
+                reason: ByeReason::Normal,
+            });
+            return Err(ConnectError::Stopped);
+        }
         let Some(body) = frames.next(tcp)? else {
             control.send(Message::Ping { t_us: now_us() });
             continue;
@@ -336,12 +420,21 @@ fn wait_welcome(
                 info!("streaming {width}x{height}, session {session:08x}");
                 return Ok(session);
             }
-            Message::PairPending => info!(
-                "PAIRING CODE {:04}: press Accept on the PC if it shows the same code",
-                link.code()
-            ),
+            Message::PairPending => {
+                info!(
+                    "PAIRING CODE {:04}: press Accept on the PC if it shows the same code",
+                    link.code()
+                );
+                pending = Some(Instant::now());
+                pairing(link.code());
+            }
             Message::Pong { .. } => {}
-            Message::Bye { reason } => return Err(format!("annexd refused: {reason:?}").into()),
+            Message::Bye { reason } => {
+                return Err(ConnectError::Refused {
+                    reason,
+                    pairing: pending.map(|p| p.elapsed()),
+                });
+            }
             other => return Err(format!("expected Welcome, got {other:?}").into()),
         }
     }

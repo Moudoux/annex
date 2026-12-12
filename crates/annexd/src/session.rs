@@ -65,7 +65,9 @@ struct BusyGuard<'a>(&'a AtomicBool);
 
 impl<'a> BusyGuard<'a> {
     fn take(flag: &'a AtomicBool) -> Option<Self> {
-        (!flag.swap(true, Ordering::AcqRel)).then_some(Self(flag))
+        // `then`, not `then_some`: a guard built eagerly and dropped on refusal would clear
+        // the flag the running session holds (two sessions at once crashed NVIDIA's driver).
+        (!flag.swap(true, Ordering::AcqRel)).then(|| Self(flag))
     }
 }
 
@@ -312,4 +314,24 @@ async fn stream_video(
     shared.input.session_end();
     tokio::task::spawn_blocking(move || pipeline.stop()).await?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_take_leaves_the_flag_set() {
+        let flag = AtomicBool::new(false);
+        let held = BusyGuard::take(&flag);
+        assert!(held.is_some());
+        assert!(BusyGuard::take(&flag).is_none());
+        assert!(
+            flag.load(Ordering::Acquire),
+            "a refusal must not free the session"
+        );
+        drop(held);
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(BusyGuard::take(&flag).is_some());
+    }
 }

@@ -1,5 +1,11 @@
 # Next session
 
+Updated 2026-12-12 ~12:20: **M3 step 4 done (uncommitted)**: status screens, reconnects, `.desktop` on the
+Surface; all measured, including pairing Accept/Reject and PC suspend/resume (resume -> video ~4.8 s, 3 s
+of it the PC's Ethernet link). Found and
+fixed an annexd busy-flag bug (two viewers could stream at once; NVIDIA's driver then crashed annexd). Block
+"M3 step 4" below. Before that:
+
 Updated 2026-12-12 ~12:00: **circles only for taps and touch starts** (pinned at the down point, fade once the
 finger moves > 10 px; committed as `6a6c1db`): drags now 0-2 events per 10 s (old circles 16.5-28), rtshell 14 % (old 20 %);
 bare circle commits are the default (circle 24 ms after a tap). Next: M3 step 4 (handoff below). Before that:
@@ -25,6 +31,83 @@ with a broadcast beacon, touch from `annex-view` injected through the portal + l
 desk (see "M2" below). M1 done the same day.
 
 ## Start here (next session)
+
+**M3 step 4 (2026-12-12 ~12:20; done, uncommitted, tree has the changes below).** Per PLAN 7.4; the state machine
+and screens were agreed with the user before coding (no auto retry after Rejected: tap; idle inhibit only
+while pairing/connected/video; Noto Sans Light baked as bitmaps).
+- **Code.** `connection.rs` (new): the connection thread's loop SEARCHING -> connect -> PAIRING -> CONNECTED
+  -> video -> lost -> SEARCHING; Busy retries after 2 s, Version/Failed after 5 s (those screens stay while
+  the PC is still in sight: no flicker), Rejected waits for a tap (`Shared::retry`), a pairing that ended
+  >= 59 s after `PairPending` reads "No answer" (annexd sends the same `Bye(Rejected)`; the wording sticks
+  across retries refused without asking). Per session: own control + receive threads and stop flag,
+  `ClockSync` reset, `Shared.control: Mutex<Option<Control>>`; on quit a Bye. The decode thread, decoder,
+  GEM buffers and wl_buffers live for the whole run (jobs and frames carry `session`; the decoder restarts
+  at a keyframe; the display shows only frames of the session it was told, `ToDisplay::Video(n)`).
+  `net/`: discovery waits forever (stop-aware, `slow` callback), `connect` returns `ConnectError::Refused
+  {reason, pairing}`, the control socket has a 500 ms write timeout and a failed send shuts it (a half
+  frame). `status/` (new): `Screen` (texts, layout, centred, rtshell's dark theme colours, long PC names
+  shortened) and `font.rs` (reads `font.bin`, alpha blit into XRGB8888; no font library). `fonts/bake.py`
+  (Pillow via `uv`, dev-time only) bakes Noto Sans Light 22/36 px ASCII + 160 px digits (171 KB);
+  `fonts/README.md` (OFL; full licence text still to add before any redistribution). `display.rs`: status
+  mode (SHM XRGB8888 buffers, at most two, drawn once per screen, freed once video is presented), idle
+  inhibit by state, touch to the PC only while video shows, a tap on Rejected retries; frames ordered by
+  (session, frame) (frame numbers restart per session: before that fix a reconnect counted 0 fps shown for
+  as long as the previous session had lasted); logs `launch: first screen rendered`, `launch: first frame
+  shown`, `reconnect: video back N ms after the stream was lost`. `main.rs`: started from Home (stderr not
+  a terminal, no `SSH_CONNECTION`) logs go to the journal (`journalctl --user -t annex`), 5-s statistics off
+  there unless `ANNEX_LOG` (target `annex::stats`); statistics only the CPU line while not streaming.
+  `crates/annex/annex.desktop` = the entry installed (by Claude, user-approved) as
+  `~/.local/share/applications/annex.desktop` on the Surface (`Exec=/home/alarm/annex/annex`,
+  `Icon=video-display`, `StartupWMClass=annex`); shows in Home's Apps with the monitor icon. 7 new tests
+  (status, font), `just check` green.
+- **annexd bug fixed** (`session.rs` `BusyGuard::take`, from M2): `bool::then_some(Self(flag))` built the
+  guard eagerly, so a *refused* viewer's guard was dropped at once and cleared the running session's busy
+  flag: the next viewer streamed alongside the first. With two NVENC sessions, stopping one made annexd
+  segfault ~2 s later in a `libnvcuvid` thread (coredump 11:57:56). Now `then(|| ...)`, regression test
+  (fails on the old code). The driver crash itself is not investigated (unreachable now).
+- **Measurements** (52/80, `just daemon-clip`-style annexd, logs and screenshots `scratch/m3/step4/`; scripts
+  `run.sh`, `restart.sh`, `busy.sh` there):
+  - **Launch -> first frame: 666 / 1152 / 1575 / 767 / 794 ms** (process start, from `/proc/self/stat`, to
+    the first frame's presentation; from Home 831 ms). Parts: first screen rendered 129-177 ms after start;
+    waiting for a beacon 77-983 ms (1 Hz: the spread); handshake ~7-23 ms; Hello -> Welcome ~340 ms (annexd
+    starts its pipeline); Welcome -> first frame ~210-250 ms. The first 5 s after a start show 11-13 dropped
+    frames (start-up burst, capture->shown p99 ~250 ms; as before step 4).
+  - **annexd restart**: immediate restart (kill + start, like `systemctl restart`): **video back 1464 ms**
+    after annex saw the connection close (detected at once). 983 ms of it waited for a beacon: the new
+    annexd's first beacon went out ~55 ms before annex listened again (a race; idea: also try the last
+    address directly after a loss). annexd down 10 s, then started: video back 0.48 s after its first beacon
+    (10449 ms after the loss). Every session after a reconnect: 60.0 fps, 0-1 skips per 5 s, rtshell
+    `video elements=1 on_plane=1` and `primary_renders="0"` (direct scanout).
+  - **Busy** (annex-view holding annexd): Busy screen, refused every ~3 s (2 s pause + next beacon), annex
+    connected 1.6 s after annex-view left, video 0.6 s later.
+  - **Pairing timeout** (fresh `ANNEX_STATE_DIR=~/annex/scratch/state-timeout` on the Surface, nobody
+    answering): Pairing screen with the code, `No answer from archlinux` 60.0 s later, tap (rtshell input
+    script) -> searching ~2 s (new PC: 2 s of beacons) -> refused at once -> same screen.
+  - **CPU while searching** (65 s, annexd stopped): **annex 0.55 % of a core, rtshell 0.35 %**, system 9.4 %
+    busy; RSS 8.4 MB with a screen shown (one 4.2 MB SHM buffer), 4.6 MB while streaming (pool freed).
+  - **Pairing with the user** (fresh test stores `~/annex/scratch/state-{reject,accept}`): **Reject**: code
+    matched (7142), "archlinux didn't accept this device" 48 ms after annexd's refusal (user answered 3.4 s
+    after the prompt). **Accept**: code matched (9624), video on the plane 0.23 s after Accept (key stored on
+    both sides; that throwaway key is now in annexd's peers on the PC).
+  - **PC suspend/resume** (user suspended from KDE, ~30 s asleep; annex detached on the Surface, clip
+    source): suspend entry 11:14:07.5 UTC -> annex "annexd silent for 3 s" 11:14:11.2 -> Reconnecting screen;
+    suspend exit 11:14:37.8 -> annexd ended the old session at once (its 3 s timer fires right after resume,
+    so no Busy) -> Ethernet link up 11:14:40.9 (igb autonegotiation, **3.0 s after resume**) -> annexd
+    accepted annex 11:14:41.8 (first beacon after link up) -> **video back 11:14:42.6: resume -> video
+    ~4.8 s** (+-0.4 s, two clocks), 60 fps afterwards. Only the beacon wait (~0.7-1 s) is annex's to
+    shorten. Not checked: a KWin-capture run after resume (the session locks on suspend).
+  - Trap found: **Claude Code holds a `block` sleep inhibitor while it works** (`systemd-inhibit --list`:
+    "Claude is working on a task"): `systemctl suspend` from a Claude command does nothing; the user
+    suspends after Claude's turn. Start annex on the Surface detached for such tests (`setsid nohup ...
+    --seconds N > /tmp/annex-suspend.log 2>&1 < /dev/null &`; the ssh client then hangs: use `ssh -n`
+    plus a timeout, or stop the client, annex keeps running).
+- **rtshell facts found** (surface-rt, not changed): a new window's static SHM content gets no
+  `wp_presentation` feedback (rtshell takes feedback only in a later render, and a static screen causes
+  none): annex times the first screen by its frame callback instead (rtshell sends it right after the render).
+  Screenshots: `pkill -USR1 -x rtshell-annex` -> `/tmp/rtshell-shot-N.png` (YU12 video shows black).
+- **Ideas, not done**: reconnect straight to the last address after a loss (saves up to a beacon interval);
+  a beacon probe so launch doesn't wait up to 1 s; SIGTERM handling (a kill sends no Bye; annexd notices
+  the EOF anyway).
 
 **Handoff 2026-12-12 ~12:00: circles for taps only done (committed as `6a6c1db`), next M3 step 4.**
 State: `c27878a` (step 3) and `6a6c1db` (taps-only circles) committed, not pushed; tree clean. `6a6c1db` has the circle rule (`circles.rs` `Tracker`, 5 new tests;

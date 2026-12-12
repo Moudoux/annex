@@ -7,6 +7,9 @@
 //! ([`Shared::hold`]); the display lets go of it when rtshell releases the `wl_buffer`. A
 //! buffer the display holds is never decoded into, and decoding waits while every buffer is
 //! a reference or held.
+//!
+//! The thread lives as long as the app: frames carry their session, and a new session
+//! (a reconnect) starts again at a keyframe.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -81,12 +84,19 @@ pub fn run(
     let mut verifier = verify.as_deref().map(Verifier::create).transpose()?;
     let mut picture = Vec::new();
     let mut last: Option<u32> = None;
+    // The decoder and its buffers outlive sessions (reconnects); a new session starts over
+    // at its first keyframe.
+    let mut session = 0;
     loop {
         let job = match jobs.recv_timeout(Duration::from_millis(200)) {
             Ok(j) => j,
             Err(RecvTimeoutError::Timeout) if !shared.stop.load(Ordering::Acquire) => continue,
             Err(_) => break,
         };
+        if job.session != session {
+            session = job.session;
+            last = None;
+        }
         if !job.keyframe && last.map(|l| l.wrapping_add(1)) != Some(job.frame) {
             shared.dec.lock().unwrap().skipped += 1;
             shared.decoder_needs_key.store(true, Ordering::Release);
@@ -146,6 +156,7 @@ pub fn run(
             }
             shared.hold(d.buffer);
             let f = Frame {
+                session: job.session,
                 buffer: d.buffer,
                 frame: job.frame,
                 capture_pc_us: job.capture_us,

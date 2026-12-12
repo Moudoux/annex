@@ -13,6 +13,7 @@ annex-keys.workspace = true
 getrandom = { workspace = true, features = ["std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-journald.workspace = true
 smithay-client-toolkit.workspace = true
 nix = { workspace = true, features = ["ioctl", "time", "hostname"] }
 

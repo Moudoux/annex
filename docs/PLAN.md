@@ -136,6 +136,12 @@ PC (annexd)                                          Surface (annex)
   waiting; Accept stores the key and sends `Welcome`. The viewer stores the PC's key on `Welcome`,
   prefers beacons with a known key, and checks the handshake's key against the beacon's.
 - Reject or 60 s timeout: the peer is ignored until the daemon restarts.
+- The Surface app (M3 step 4, 2026-12-12) never gives up: discovery waits for beacons as long as it runs;
+  after a lost stream (annexd closed, `Bye`, 3 s silence) it searches again. `Busy`: again after 2 s
+  (annexd frees a dead session after 3 s of silence); `Version`/`Failed`: after 5 s; `Rejected` (or the
+  pairing timeout, told apart by >= 59 s after `PairPending`): no automatic retry (it would re-ask the PC's
+  user on every annexd restart), a tap on the screen tries again (decided by the user). annexd allows one
+  viewer at a time; its busy flag was cleared by any refusal until 2026-12-12 (fixed, see next-session).
 
 ### 4.2 Media transport
 
@@ -295,8 +301,18 @@ PC (annexd)                                          Surface (annex)
   the next video commit measured no better and shows the circle a vblank later: 24 vs 39 ms
   after a tap). rtshell composites only while a circle is shown; otherwise the video stays in
   direct scanout.
-- Status screen when not streaming: "Looking for your PC…", the pairing code, "Connected"
-  -> video. Drawn with a minimal renderer (SHM is fine for these static screens).
+- Status screens when not streaming (**built 2026-12-12**, M3 step 4; layouts agreed with the user):
+  "Looking for your PC…" / "Reconnecting to PC…", "Pair with PC" + the 4-digit code (waiting for Accept),
+  "PC didn't accept this device" / "No answer from PC" (tap to try again), "PC is showing on another
+  device", "Can't show PC" (version, capture failure), "Connected to PC" until the first frame. Static, in
+  the fullscreen window: an XRGB8888 SHM buffer (at most two), drawn once per screen on the CPU with an
+  own bitmap font (Noto Sans Light, what rtshell's UI font resolves to, baked on the PC by
+  `crates/annex/fonts/bake.py`; no font library), rtshell's dark theme colours. rtshell composites it; the
+  first video frame replaces it (direct scanout again) and the SHM pool is freed. The decoder and its
+  buffers outlive sessions. Idle inhibit only while video, pairing or "Connected" shows (a Surface left
+  searching may blank). Started from Home, logs go to the journal. Measured: first screen ~130-180 ms after
+  the process starts, launch -> first frame 0.7-1.6 s (mostly the 1 Hz beacon), searching costs 0.55 % of a
+  core (rtshell 0.35 %).
 
 ### 4.5 Changes needed in rtshell (surface-rt project)
 
@@ -449,7 +465,11 @@ thread, UDP thread: replay -> decrypt -> reassembly -> NACK), `decode/` (ported 
    `on_plane=1` throughout.
 4. Status screens ("Looking for your PC...", code, waiting for Accept, Rejected/Busy/timeout),
    reconnect after annexd restart / PC sleep, `.desktop` in `~/.local/share`. Measure launch ->
-   first frame, reconnect time, CPU while searching.
+   first frame, reconnect time, CPU while searching. **Done 2026-12-12** (next-session "M3 step 4"):
+   launch -> first frame 0.67-1.58 s (from Home 0.83 s), annexd restart -> video back 1.46 s, PC
+   resume -> video ~4.8 s (3 s of it the PC's Ethernet link), Accept -> video 0.23 s, Reject / timeout /
+   Busy screens checked, searching 0.55 % of a core, `.desktop` installed and launching from Home.
+   **M3 done.**
 Not in M3: rotation, Wi-Fi power save via NetworkManager, `--stats` polish.
 **M4: polish.** Latency/frame-drop stats (`annex --stats`), loss recovery tuning, systemd
 user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).

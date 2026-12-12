@@ -27,7 +27,10 @@ Cargo workspace (PLAN.md section 5):
 - `crates/annex`: the Surface app (M3): `net/`, `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
   window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images, fade timing and the taps-only rule `Tracker`; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
   presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
-  trace, runs on the PC), `stats.rs`.
+  trace, runs on the PC), `stats.rs`, `connection.rs` (the connection thread: search -> pair -> stream -> lost,
+  retries, per-session threads), `status/` (status screens: `Screen` texts/layout, `font.rs` bitmap font from
+  `font.bin`, baked by `crates/annex/fonts/bake.py`), `annex.desktop` (installed on the Surface in
+  `~/.local/share/applications`).
 
 ## Commands
 
@@ -109,5 +112,13 @@ Cargo workspace (PLAN.md section 5):
 - ashpd 0.14: `remote_desktop` needs the `screencast` feature to build; it uses zbus 6.
 - New pairing on the PC: a notification with Accept/Reject (60 s); Reject or timeout ignores
   that key until annexd restarts.
+- rtshell sends no `wp_presentation` feedback for a new window's static SHM content (no later render takes
+  it): annex times its first status screen by the frame callback. Screenshot: `pkill -USR1 -x rtshell-annex`
+  on the Surface -> `/tmp/rtshell-shot-N.png` (YU12 video shows black).
+- annex started from rtshell's Home logs to the journal (`journalctl --user -t annex`, no 5 s statistics);
+  over SSH it logs to stderr. Pairing tests: a fresh `ANNEX_STATE_DIR` under `~/annex/scratch/` on the
+  Surface; each Accept adds that throwaway key to annexd's peers.
+- Claude Code holds a `block` sleep inhibitor while it works: `systemctl suspend` from a Claude command does
+  nothing. PC sleep tests: the user suspends after Claude's turn; run annex detached on the Surface.
 - `gst-launch pipewiresrc` needs `target-object=<object.serial>` (from `pw-cli info <id>`) in
   PipeWire 1.6; zkde's `serial` event is not that serial.

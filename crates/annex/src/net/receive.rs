@@ -7,7 +7,7 @@
 
 use std::net::{TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ use crate::{Result, Shared, stats};
 
 /// A complete frame for the decode thread.
 pub struct Job {
+    /// The session it belongs to (annex's own count, [`crate::Shared::session`]).
+    pub session: u64,
     pub frame: u32,
     pub keyframe: bool,
     pub repaired: bool,
@@ -40,6 +42,8 @@ pub struct Job {
 /// Cumulative receive counters, published for the statistics.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
+    /// The session these counters belong to (they start at zero in each).
+    pub session: u64,
     pub reasm: ReasmStats,
     pub nack: NackStats,
     pub nacks_sent: u64,
@@ -64,9 +68,13 @@ pub const STALL_US: u64 = 50_000;
 /// Publish counters at most this often (a lock per datagram would be wasteful).
 const PUBLISH_US: u64 = 50_000;
 
+/// Runs until `stop` (the session's flag) or an error.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     udp: UdpSocket,
     session: u32,
+    generation: u64,
+    stop: &AtomicBool,
     link: Arc<Link>,
     control: Control,
     tcp: TcpStream,
@@ -78,14 +86,17 @@ pub fn run(
     let mut buf = vec![0u8; MAX_DATAGRAM + 64];
     let mut plain = Vec::with_capacity(MAX_DATAGRAM);
     let mut replay = ReplayWindow::default();
-    let mut c = Counters::default();
+    let mut c = Counters {
+        session: generation,
+        ..Default::default()
+    };
     let mut bursts = Bursts::new(now_us());
     let mut next_ping = 0u64;
     let mut next_publish = 0u64;
     let mut ranges = Vec::new();
     let mut last_rx = 0u64;
 
-    while !shared.stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
         let now = now_us();
         if now >= next_ping {
             control.send(Message::Ping { t_us: now });
@@ -135,6 +146,7 @@ pub fn run(
         }
         while let Some(f) = reasm.pop() {
             let job = Job {
+                session: generation,
                 frame: f.frame,
                 keyframe: f.keyframe,
                 repaired: f.repaired,

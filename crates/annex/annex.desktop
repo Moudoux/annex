@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=annex
+GenericName=PC Screen
+Comment=Use this Surface as a wireless monitor for your PC
+Exec=/home/alarm/annex/annex
+Icon=video-display
+Terminal=false
+StartupNotify=false
+StartupWMClass=annex
+Categories=Utility;
+Keywords=monitor;screen;display;pc;
