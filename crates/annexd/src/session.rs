@@ -27,10 +27,12 @@ use crate::input::Input;
 use crate::notify::Notifier;
 use crate::pipeline::Pipeline;
 use crate::status::{Live, Mode, Viewer};
+use crate::wake::Asleep;
 
 const TIMEOUT: Duration = Duration::from_micros(control::TIMEOUT_US);
 /// How long the pairing question waits for the user (PLAN 4.1).
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
+const SLEEP_ANSWER: Duration = Duration::from_micros(control::SLEEP_ANSWER_US);
 
 /// The user's answer to a pairing question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +53,13 @@ pub struct Shared {
     /// Keys rejected (or not answered) since annexd started.
     ignored: Mutex<HashSet<PublicKey>>,
     notifier: Notifier,
-    /// Leaves `On` when annexd is asked to stop (SIGTERM, Ctrl+C) or the user disconnects.
+    /// Leaves `On` when annexd is asked to stop (SIGTERM, Ctrl+C), the user disconnects or the
+    /// PC goes to sleep.
     mode: watch::Receiver<Mode>,
     /// The device being served, for the tray.
     viewer: watch::Sender<Viewer>,
+    /// The viewer that was told to sleep, until one connects again.
+    pub asleep: Mutex<Option<Asleep>>,
 }
 
 impl Shared {
@@ -74,6 +79,7 @@ impl Shared {
             notifier: Notifier::default(),
             mode,
             viewer,
+            asleep: Mutex::new(None),
         }
     }
 }
@@ -211,6 +217,7 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Re
         version,
         udp_port,
         name,
+        wake_mac,
     }) = hello
     else {
         return Err(format!("expected Hello, got {hello:?}").into());
@@ -257,7 +264,21 @@ pub async fn run(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) -> Re
         }
     }
 
-    stream_video(ch, peer, udp_port, name, link, &shared).await
+    let viewer = Streamed {
+        dest: SocketAddr::new(peer.ip(), udp_port),
+        device: name,
+        wake_mac,
+    };
+    stream_video(ch, viewer, link, &shared).await
+}
+
+/// The viewer a session streams to.
+struct Streamed {
+    /// Where its video goes.
+    dest: SocketAddr,
+    device: String,
+    /// `None`: it can't be woken, so it isn't put to sleep either.
+    wake_mac: Option<[u8; 6]>,
 }
 
 /// Ask the user about a new viewer; answer its pings meanwhile.
@@ -292,9 +313,7 @@ async fn pair(ch: &mut Channel, shared: &Shared, name: &str, code: u16) -> Resul
 
 async fn stream_video(
     mut ch: Channel,
-    peer: SocketAddr,
-    udp_port: u16,
-    device: String,
+    viewer: Streamed,
     link: Arc<Link>,
     shared: &Shared,
 ) -> Result<()> {
@@ -305,7 +324,11 @@ async fn stream_video(
         return Ok(());
     }
     let session = getrandom::u32()?;
-    let dest = SocketAddr::new(peer.ip(), udp_port);
+    let Streamed {
+        dest,
+        device,
+        wake_mac,
+    } = viewer;
     let (failed_tx, mut failed_rx) = unbounded_channel();
     let live = Arc::new(Live::default());
     let counts = live.clone();
@@ -318,6 +341,12 @@ async fn stream_video(
         }
     };
     info!(session = format_args!("{session:08x}"), %dest, "streaming");
+    // Ends the magic packets.
+    let woken = shared.asleep.lock().unwrap().take();
+    if let Some(t) = woken.and_then(|a| a.resumed) {
+        let secs = t.elapsed().as_secs_f64();
+        info!("the viewer is back {secs:.1} s after the PC");
+    }
     shared.input.session_start();
     shared.viewer.send_replace(Viewer::Connected {
         device,
@@ -361,6 +390,13 @@ async fn stream_video(
                     return Err(e.into());
                 }
                 _ = ended(&mut mode) => {
+                    let sleeping = *mode.borrow() == Mode::Sleeping;
+                    if sleeping && let Some(mac) = wake_mac {
+                        let ip = dest.ip();
+                        *shared.asleep.lock().unwrap() = Some(Asleep { ip, mac, resumed: None });
+                        send_to_sleep(&mut ch).await;
+                        return Ok(());
+                    }
                     ch.bye(ByeReason::Normal).await;
                     info!("ending the session: told the viewer");
                     return Ok(());
@@ -372,6 +408,31 @@ async fn stream_video(
     shared.input.session_end();
     tokio::task::spawn_blocking(move || pipeline.stop()).await?;
     result
+}
+
+/// The PC is going to sleep: the viewer should too. An answer that doesn't come may only be
+/// lost (the network goes down at the same time), so the viewer is woken later in any case;
+/// that does nothing to one that is awake.
+async fn send_to_sleep(ch: &mut Channel) {
+    let t = Instant::now();
+    let asked = async {
+        ch.send(Message::Sleep).await?;
+        loop {
+            match ch.recv().await? {
+                Some(Message::Sleeping) => return Ok(()),
+                Some(_) => {} // pings, touch and NACKs on their way
+                None => return Err(crate::Error::from("the viewer closed the connection")),
+            }
+        }
+    };
+    match timeout(SLEEP_ANSWER, asked).await {
+        Ok(Ok(())) => info!(
+            "the viewer goes to sleep too: answered in {:.1} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        ),
+        Ok(Err(e)) => warn!("telling the viewer to sleep: {e}"),
+        Err(_) => warn!("told the viewer to sleep, no answer within {SLEEP_ANSWER:?}"),
+    }
 }
 
 #[cfg(test)]

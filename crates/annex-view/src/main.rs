@@ -315,6 +315,7 @@ fn run() -> Result<()> {
         version: PROTOCOL_VERSION,
         udp_port,
         name: hostname(),
+        wake_mac: None, // must not put this PC to sleep
     });
     let mut opener = ControlOpener::default();
     let mut frames = Frames::default();

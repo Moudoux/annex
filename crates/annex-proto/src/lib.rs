@@ -31,7 +31,7 @@ pub mod retransmit;
 pub mod video;
 
 /// Version carried in the beacon, the video header and `Hello`. Bump on any wire change.
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 /// UDP port the PC broadcasts its beacon to.
 pub const BEACON_PORT: u16 = 47800;
 /// TCP port of annexd's control channel.

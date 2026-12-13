@@ -10,6 +10,9 @@
 //!     +-- lost (annexd closed, Bye, 3 s silence: PC asleep) <-- video
 //! ```
 //!
+//! A PC that goes to sleep says so first (`Message::Sleep`): we answer and suspend too
+//! ([`crate::sleep`]); annexd ends the session and wakes us when the PC is back.
+//!
 //! Each session gets its own control and receive threads and stop flag; the decode thread
 //! and the window outlive sessions, so a reconnect costs no new buffers. A retry after
 //! Busy/Failed keeps that screen while the PC is still in sight, so it doesn't flicker.
@@ -52,6 +55,9 @@ const PAIRING_TIMED_OUT: Duration = Duration::from_secs(59);
 const KEEP_SCREEN: Duration = Duration::from_secs(3);
 /// Only the PC just streamed from (or tried) is taken for this long; then any PC is.
 const STICK_FOR: Duration = Duration::from_secs(10);
+/// The same after going to sleep with the PC: this clock stands still while we sleep, but our
+/// Wi-Fi takes 5-13 s to come back, and another PC may be in sight before this one.
+const STICK_AFTER_SLEEP: Duration = Duration::from_secs(30);
 /// PCs remembered for direct tries.
 const MAX_RECENT: usize = 4;
 
@@ -280,7 +286,7 @@ pub fn run(
                 *shared.summary.lock().unwrap() = summary::Totals::new(generation, now_us());
                 ui.video(generation);
                 let t = Instant::now();
-                let end = run_session(s, generation, shared, &jobs);
+                let (end, slept) = run_session(s, generation, shared, &jobs);
                 info!(
                     "session {generation} ended after {:.1} s: {end}",
                     t.elapsed().as_secs_f64()
@@ -288,7 +294,8 @@ pub fn run(
                 log_summary(shared, generation);
                 lost = Some(name);
                 chosen = None;
-                prefer = Some((target.key, Instant::now() + STICK_FOR));
+                let stick = if slept { STICK_AFTER_SLEEP } else { STICK_FOR };
+                prefer = Some((target.key, Instant::now() + stick));
             }
             Err(ConnectError::Stopped) => break,
             Err(ConnectError::Refused { reason, pairing }) => {
@@ -373,16 +380,17 @@ fn wait_for_tap(shared: &Shared) -> bool {
     false
 }
 
-/// Stream one session until it ends; returns why.
+/// Stream one session until it ends; returns why, and whether the PC told us to sleep.
 fn run_session(
     s: Session,
     generation: u64,
     shared: &Arc<Shared>,
     jobs: &SyncSender<Job>,
-) -> String {
+) -> (String, bool) {
     *shared.clock.lock().unwrap() = ClockSync::default();
     shared.decoder_needs_key.store(false, Ordering::Release);
     let stop = Arc::new(AtomicBool::new(false));
+    let slept = Arc::new(AtomicBool::new(false));
     let control = s.control.clone();
     *shared.control.lock().unwrap() = Some(control.clone());
 
@@ -391,6 +399,7 @@ fn run_session(
         let tcp_probe = tcp.try_clone()?;
         let control_thread: JoinHandle<String> = {
             let (shared, stop, link) = (shared.clone(), stop.clone(), s.link.clone());
+            let (slept, control) = (slept.clone(), control.clone());
             std::thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
@@ -406,6 +415,14 @@ fn run_session(
                             }
                             Ok(Message::Bye { reason }) => {
                                 break format!("annexd said bye: {reason:?}");
+                            }
+                            Ok(Message::Sleep) => {
+                                // The answer first: the network goes down with us. Once per
+                                // session, whatever the PC sends.
+                                control.send(Message::Sleeping);
+                                if !slept.swap(true, Ordering::AcqRel) {
+                                    crate::sleep::suspend();
+                                }
                             }
                             Ok(other) => warn!("unexpected message: {other:?}"),
                             Err(e) => break format!("control channel: {e}"),
@@ -438,7 +455,7 @@ fn run_session(
         Err(e) => {
             *shared.control.lock().unwrap() = None;
             control.shutdown();
-            return format!("starting the session: {e}");
+            return (format!("starting the session: {e}"), false);
         }
     };
 
@@ -465,7 +482,7 @@ fn run_session(
     } else if !r.is_empty() {
         why = format!("{r} ({why})");
     }
-    why
+    (why, slept.load(Ordering::Acquire))
 }
 
 #[cfg(test)]

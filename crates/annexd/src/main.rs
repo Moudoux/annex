@@ -16,6 +16,7 @@ mod sender;
 mod session;
 mod status;
 mod testsrc;
+mod wake;
 
 // The platform parts: the same names and interfaces on both systems.
 #[cfg_attr(target_os = "macos", path = "mac/capture.rs")]
@@ -28,12 +29,14 @@ mod input;
 mod notify;
 #[cfg_attr(target_os = "macos", path = "mac/screencast.rs")]
 mod screencast;
+#[cfg_attr(target_os = "macos", path = "mac/sleep.rs")]
+mod sleep;
 #[cfg_attr(target_os = "macos", path = "mac/tray.rs")]
 mod tray;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use annex_proto::CONTROL_PORT;
 use tokio::net::{TcpListener, TcpStream};
@@ -54,6 +57,9 @@ const BIND_ADDR: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 /// How long a stop waits for sessions to say Bye and tear down their pipeline.
 const STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long the PC's sleep waits for the same (the viewer's answer alone gets 1 s). logind
+/// allows 5 s.
+const SLEEP_GRACE: Duration = Duration::from_secs(2);
 
 fn init_logging() {
     use tracing_subscriber::prelude::*;
@@ -146,6 +152,15 @@ async fn accept(open: &Option<Open>) -> std::io::Result<(TcpStream, SocketAddr)>
     }
 }
 
+/// Wait until every session has ended, at most `grace`. Handshakes don't watch the mode and may
+/// take longer.
+async fn drain(sessions: &mut JoinSet<()>, grace: Duration) {
+    let drained = async { while sessions.join_next().await.is_some() {} };
+    if tokio::time::timeout(grace, drained).await.is_err() {
+        debug!("{} connection(s) still open", sessions.len());
+    }
+}
+
 async fn serve() -> Result<()> {
     let store = annex_keys::Store::open("annex").map_err(|e| format!("key store: {e}"))?;
     let keys = store
@@ -170,11 +185,15 @@ async fn serve() -> Result<()> {
         Err(_) => BIND_ADDR,
     };
     let addr = SocketAddrV4::new(bind, CONTROL_PORT);
-    // `None` while the user has turned connections off.
+    // `None` while the user has turned connections off, or the PC sleeps.
     let mut open = Some(Open::new(addr, public).await?);
     // After the listener: an annexd that can't run shows no icon.
     let (commands, mut commands_rx) = tokio::sync::mpsc::unbounded_channel();
     tray::spawn(mode_rx, viewer_rx, commands);
+
+    let mut power = sleep::spawn();
+    // Sends the magic packets after the PC is back.
+    let mut waking: Option<tokio::task::JoinHandle<()>> = None;
 
     let mut sessions = JoinSet::new();
     let signal = loop {
@@ -204,7 +223,7 @@ async fn serve() -> Result<()> {
                     mode.send_replace(Mode::Paused);
                     info!("connections turned off");
                 }
-                Command::Resume if open.is_none() => match Open::new(addr, public).await {
+                Command::Resume if *mode.borrow() == Mode::Paused => match Open::new(addr, public).await {
                     Ok(o) => {
                         open = Some(o);
                         mode.send_replace(Mode::On);
@@ -216,6 +235,43 @@ async fn serve() -> Result<()> {
                 Command::Resume => {}
                 Command::Quit => break "tray menu",
             },
+            Some(event) = power.recv() => match event {
+                sleep::Event::Sleep(hold) => {
+                    let t = Instant::now();
+                    if let Some(w) = waking.take() {
+                        w.abort();
+                    }
+                    if *mode.borrow() == Mode::On {
+                        // Before the sessions end: the viewer tries again at once.
+                        open = None;
+                        mode.send_replace(Mode::Sleeping);
+                        drain(&mut sessions, SLEEP_GRACE).await;
+                    }
+                    info!("the PC goes to sleep: ready in {} ms", t.elapsed().as_millis());
+                    hold.release();
+                }
+                sleep::Event::Wake if *mode.borrow() == Mode::Sleeping => {
+                    info!("the PC is back");
+                    match Open::new(addr, public).await {
+                        Ok(o) => {
+                            open = Some(o);
+                            mode.send_replace(Mode::On);
+                        }
+                        // The menu offers to try again.
+                        Err(e) => {
+                            warn!("{e}");
+                            mode.send_replace(Mode::Paused);
+                        }
+                    }
+                    let shared = shared.clone();
+                    waking = Some(tokio::spawn(async move {
+                        if let Err(e) = wake::run(&shared.asleep).await {
+                            warn!("waking the viewer: {e}");
+                        }
+                    }));
+                }
+                sleep::Event::Wake => {}
+            },
             _ = tokio::signal::ctrl_c() => break "SIGINT",
             _ = sigterm.recv() => break "SIGTERM",
         }
@@ -226,10 +282,6 @@ async fn serve() -> Result<()> {
     // Nor announce a PC that is going away (a viewer found it and was refused).
     drop(open);
     mode.send_replace(Mode::Stopping);
-    let drained = async { while sessions.join_next().await.is_some() {} };
-    if tokio::time::timeout(STOP_GRACE, drained).await.is_err() {
-        // Handshakes don't watch the mode; they just end with the process.
-        debug!("{} connection(s) still open at exit", sessions.len());
-    }
+    drain(&mut sessions, STOP_GRACE).await;
     Ok(())
 }

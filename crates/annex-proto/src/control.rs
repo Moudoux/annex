@@ -13,6 +13,8 @@ pub const MAX_BODY: usize = 1024;
 pub const TIMEOUT_US: u64 = 3_000_000;
 /// The viewer pings this often, so the PC always hears from it.
 pub const PING_INTERVAL_US: u64 = 1_000_000;
+/// How long the PC waits for `Sleeping` before it goes to sleep anyway (PLAN 4.8).
+pub const SLEEP_ANSWER_US: u64 = 1_000_000;
 /// Longest device name in `Hello`.
 pub const MAX_NAME: usize = 63;
 /// Most touch contacts in one frame (PLAN 4.3).
@@ -76,11 +78,13 @@ impl Contact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// Viewer -> PC, first message after the handshake: where to send video, and a name for
-    /// the pairing notification.
+    /// the pairing notification. `wake_mac`: the address a magic packet wakes it by; without
+    /// one the PC never puts it to sleep.
     Hello {
         version: u8,
         udp_port: u16,
         name: String,
+        wake_mac: Option<[u8; 6]>,
     },
     /// PC -> viewer: the viewer's key is new; the PC asks the user (up to 60 s). The viewer
     /// shows the pairing code meanwhile and keeps pinging.
@@ -104,6 +108,12 @@ pub enum Message {
     /// Viewer -> PC: these video datagrams (by counter) didn't arrive; send them again.
     /// 1 to [`MAX_NACK_RANGES`] ranges; extra ranges are not encoded.
     Nack { ranges: Vec<CounterRange> },
+    /// PC -> viewer, while streaming only: the PC is going to sleep, go to sleep too. Nothing
+    /// else does that (not `Bye`, not a lost connection). The PC ends the session after the
+    /// answer and wakes the viewer when it is back.
+    Sleep,
+    /// Viewer -> PC: got `Sleep`, trying to.
+    Sleeping,
 }
 
 const HELLO: u8 = 1;
@@ -115,6 +125,8 @@ const BYE: u8 = 6;
 const PAIR_PENDING: u8 = 7;
 const TOUCH: u8 = 8;
 const NACK: u8 = 9;
+const SLEEP: u8 = 10;
+const SLEEPING: u8 = 11;
 
 impl Message {
     /// Append the body (no length prefix, not encrypted).
@@ -124,11 +136,14 @@ impl Message {
                 version,
                 udp_port,
                 name,
+                wake_mac,
             } => {
                 out.push(HELLO);
                 out.push(*version);
                 out.extend_from_slice(&udp_port.to_le_bytes());
                 put_str(out, name, MAX_NAME);
+                out.push(wake_mac.is_some() as u8);
+                out.extend_from_slice(&wake_mac.unwrap_or_default());
             }
             Message::PairPending => out.push(PAIR_PENDING),
             Message::Welcome {
@@ -180,6 +195,8 @@ impl Message {
                     out.extend_from_slice(&r.len.to_le_bytes());
                 }
             }
+            Message::Sleep => out.push(SLEEP),
+            Message::Sleeping => out.push(SLEEPING),
         }
     }
 
@@ -190,6 +207,7 @@ impl Message {
                 version: r.u8()?,
                 udp_port: r.u16()?,
                 name: r.str(MAX_NAME, "name")?,
+                wake_mac: wake_mac(&mut r)?,
             },
             PAIR_PENDING => Message::PairPending,
             WELCOME => Message::Welcome {
@@ -264,10 +282,26 @@ impl Message {
                 }
                 Message::Nack { ranges }
             }
+            SLEEP => Message::Sleep,
+            SLEEPING => Message::Sleeping,
             t => return Err(Error::Kind(t)),
         };
         r.finish()?;
         Ok(msg)
+    }
+}
+
+fn wake_mac(r: &mut Reader<'_>) -> Result<Option<[u8; 6]>, Error> {
+    let has = r.u8()?;
+    let mut mac = [0; 6];
+    for b in &mut mac {
+        *b = r.u8()?;
+    }
+    match has {
+        0 => Ok(None),
+        // A device's own address is never a group address, nor zero.
+        1 if mac[0] & 1 == 0 && mac != [0; 6] => Ok(Some(mac)),
+        _ => Err(Error::Invalid("wake address")),
     }
 }
 
@@ -293,6 +327,13 @@ mod tests {
                 version: 1,
                 udp_port: 50_123,
                 name: "surface".into(),
+                wake_mac: Some([0x02, 1, 2, 3, 4, 0xff]),
+            },
+            Message::Hello {
+                version: 4,
+                udp_port: 1,
+                name: String::new(),
+                wake_mac: None,
             },
             Message::PairPending,
             Message::Welcome {
@@ -338,6 +379,8 @@ mod tests {
                     })
                     .collect(),
             },
+            Message::Sleep,
+            Message::Sleeping,
         ]
     }
 
@@ -403,11 +446,29 @@ mod tests {
             version: 2,
             udp_port: 1,
             name: "é".repeat(40),
+            wake_mac: None,
         };
         let Message::Hello { name, .. } = Message::decode_body(&body(&m)).unwrap() else {
             panic!()
         };
         assert_eq!(name, "é".repeat(31));
+    }
+
+    #[test]
+    fn wake_addresses_belong_to_one_device() {
+        let hello = |has: u8, mac: [u8; 6]| {
+            let mut b = vec![HELLO, 4, 1, 0];
+            put_str(&mut b, "x", MAX_NAME);
+            b.push(has);
+            b.extend_from_slice(&mac);
+            Message::decode_body(&b)
+        };
+        let bad = Err(Error::Invalid("wake address"));
+        assert!(hello(1, [0x28, 0, 0, 0, 0, 1]).is_ok());
+        assert_eq!(hello(1, [0xff; 6]), bad);
+        assert_eq!(hello(1, [0x01, 0, 0x5e, 0, 0, 1]), bad);
+        assert_eq!(hello(1, [0; 6]), bad);
+        assert_eq!(hello(2, [0x28, 0, 0, 0, 0, 1]), bad);
     }
 
     #[test]

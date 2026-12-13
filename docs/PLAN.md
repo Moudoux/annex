@@ -184,7 +184,7 @@ PC (annexd)                                          Surface (annex)
 - Control channel (TCP): `u16` length + body (one Noise message from M2), body = type byte +
   fixed fields: Hello (version, UDP port), Welcome (session, 1366, 768), KeyframeRequest,
   Ping/Pong (viewer every 1 s; Pong carries the PC clock for the offset), Bye (reason),
-  Nack (ranges of datagram counters; from PROTOCOL_VERSION 3). Either
+  Nack (ranges of datagram counters; from PROTOCOL_VERSION 3), Sleep / Sleeping (4.8; from version 4). Either
   side drops the session after 3 s of silence. One viewer at a time; others get Bye(Busy).
 - **Loss strategy (decided 2026-12-11, after M2; built the same day): NACK + retransmit** of
   missing datagrams, with the keyframe re-request as fallback; intra refresh only if bursts
@@ -429,6 +429,39 @@ in `crates/annexd/src/mac/`, chosen in `main.rs`.
 
 - Start: a LaunchAgent in the login session, restarted after failures only (like the systemd unit).
 
+### 4.8 Sleeping and waking with the PC
+
+Agreed with the user 2026-12-13, built the same day; the first real PC sleep (20 s) worked, longer ones are untested. If the Surface is connected when the
+PC goes to sleep, it sleeps too, and it wakes when the PC wakes, without an unlock.
+
+- **Sleep, PC side** (`sleep.rs`, `session.rs`): annexd listens to logind's `PrepareForSleep` on the system bus and holds a `delay`
+  inhibitor (the PC allows 5 s). On `true` it closes the control port and the beacon (as "Disconnect" does: the Surface would reconnect
+  within 250 ms), sends `Sleep`, waits up to 1 s for `Sleeping`, ends the session and releases the inhibitor (after 2 s at most). Sent
+  at once: NetworkManager reacts to the same signal and may take the network down.
+- **Sleep, Surface side** (`crates/annex/src/sleep.rs`): annex answers, then runs `systemctl --no-ask-password suspend` on its own
+  thread (no zbus). polkit allows it in rtshell's login session, which an annex started from Home is part of, and refuses it
+  over SSH (both checked with `pkcheck`). Refused: it stays awake and logs it.
+- **Only `Sleep` does that**, and it is only sent while streaming. A disconnect, a `Bye`, annexd restarting or the PC vanishing never
+  puts the Surface to sleep. A viewer without a wake address in `Hello` (annex-view) gets `Bye` instead.
+- **Wake** (`wake.rs`): annexd remembers, in memory, the address and Wi-Fi MAC of the viewer it sent `Sleep` to, also if no answer came (it
+  may only be lost). On `PrepareForSleep(false)` it opens the port again and sends a magic packet (UDP, port 9) every second until a
+  viewer streams, for at most **60 s**: the PC's Ethernet takes ~3 s, the Surface's Wi-Fi 5-13 s, more if it drops again (reason
+  15). After that it stays remembered: the PC's next wake tries again. No root needed.
+  **Unicast, not broadcast** (measured 2026-12-13): the Wi-Fi chip ignores broadcasts while the Surface sleeps. A sleeping Surface answers
+  no ARP, so the access point needs proxy ARP (UniFi: a setting of the Wi-Fi network); without it the PC can't reach the Surface.
+- After a sleep annex sticks to this PC for 30 s of awake time instead of 10, so it doesn't take the Mac while the PC's network comes back.
+- **Depends on wake on WLAN**: works since the Surface's kernel 7.0.1-12 (2026-12-13, 7 of 7 logged wakes after 1-2 min asleep; back on
+  Wi-Fi after ~5 s, once 12.6 s). Longer sleeps were not tested (user's decision): surface-rt `notes/26-wake-on-wlan.md`.
+- **Lock screen:** rtshell locks before every sleep, and shows annex over the lock screen (surface-rt `DESKTOP-SHELL.md` "annex over
+  the lock screen"): touch works, leaving annex needs the unlock, every time and not only after a sleep the PC asked for. An
+  explicit lock (Super+L) shows the lock screen.
+- **Wire** (`PROTOCOL_VERSION` 4): `Sleep`, `Sleeping`, and `wake_mac` in `Hello`. annexd refuses other versions, so both packages
+  are updated together.
+- **Security:** the sleep message travels in the Noise session, so only a paired PC can send it. Magic packets aren't
+  authenticated: any device on the LAN can wake the Surface, which shows nothing but its lock screen or annex.
+- Not covered: a Surface that went to sleep by itself (power button, idle) isn't woken. macOS (4.7): the Mac's annexd says nothing
+  when it sleeps (`mac/sleep.rs` is a stub).
+
 ## 5. Layout
 
 ```
@@ -553,6 +586,13 @@ Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the u
    `annex` in kde.task via the `github` template), surface-rt `build/repo/annex/PKGBUILD` (cross-built
    from a pinned commit) + `install-annex.sh`; `LICENSE` (MIT) and `fonts/OFL.txt` added; both build from GitHub at the
    step 4 commit. Installing is the user's (taskpod on the PC, install-annex.sh on the Surface).
+
+**M5: sleep and wake with the PC** (4.8; agreed 2026-12-13). Steps:
+1. Wake on WLAN on the Surface (surface-rt `notes/26-wake-on-wlan.md`). **Done 2026-12-13**: it wakes, so real sleep and
+   not the fallback. The overnight gate was dropped by the user.
+2. annexd + annex: the sleep message, suspend, magic packet. **Built 2026-12-13**; first real sleep: PC suspend request ->
+   Surface suspending 0.2 s, PC resume -> video 12.1 s.
+3. rtshell: annex over the lock screen. **Built 2026-12-13**, tested by script on the Surface, not packaged.
 
 ## 8. Open questions
 

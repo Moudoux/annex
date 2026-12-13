@@ -234,6 +234,7 @@ pub fn connect(
         version: PROTOCOL_VERSION,
         udp_port: udp.local_addr()?.port(),
         name: hostname(),
+        wake_mac: crate::sleep::wifi_mac(),
     });
     let mut opener = ControlOpener::default();
     let mut frames = Frames::default();

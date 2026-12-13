@@ -15,6 +15,8 @@ pub enum Mode {
     /// Surface reconnects by itself within a second, so ending the session alone does nothing).
     /// Not remembered: annexd starts with connections on.
     Paused,
+    /// The PC is going to sleep or asleep: as `Paused`, until it is back.
+    Sleeping,
     /// annexd is exiting.
     Stopping,
 }

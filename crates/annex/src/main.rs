@@ -38,6 +38,7 @@ mod fifo;
 mod net;
 mod pacing;
 mod replay;
+mod sleep;
 mod stats;
 mod status;
 mod summary;

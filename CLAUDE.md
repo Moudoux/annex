@@ -23,15 +23,16 @@ Cargo workspace (PLAN.md section 5):
   again while the screen is still; pure logic), `sender.rs` (packetise, pace,
   answer NACKs, keep-alive, stats), `session.rs` (handshake, pairing, TCP control), `notify.rs` (Accept/Reject
   notification), `status.rs` (what the tray says; pure logic), `tray.rs` (StatusNotifierItem + dbusmenu by hand on zbus),
+  `sleep.rs` (logind: the PC sleeps or is back; PLAN 4.8), `wake.rs` (magic packets to the Surface it put to sleep),
   `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
-  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast`, `tray` (only logs) with the same
+  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast`, `sleep` (no events), `tray` (only logs) with the same
   interfaces (PLAN 4.7); a change to one side's interface needs the other.
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.
 - `crates/annex`: the Surface app (M3): `net/` (`discover.rs`: which PC to take, or ask; PLAN 4.1), `decode/` (tegra_vde on GEM dmabufs), `display.rs` (sctk/calloop
   window, dmabuf wl_buffers, the mailbox, presentation feedback, `--trace`), `elastic.rs` (the default presentation policy: elastic FIFO + come-down rule, pure logic), `touch.rs` (wl_touch -> `Message::Touch` frames, pure logic), `circles.rs` (touch circle images, fade timing and the taps-only rule `Tracker`; display.rs shows them as SHM subsurfaces), `fifo.rs` / `pacing.rs` (timer-driven
   presentation policies, debug only, pure logic), `replay.rs` (`annex --replay TRACE`: a policy on a recorded
-  trace, runs on the PC), `stats.rs`, `summary.rs` (per-session summary line), `connection.rs` (the connection thread: search -> pair -> stream -> lost,
+  trace, runs on the PC), `sleep.rs` (suspend when the PC says so, the Wi-Fi MAC), `stats.rs`, `summary.rs` (per-session summary line), `connection.rs` (the connection thread: search -> pair -> stream -> lost,
   retries, per-session threads), `status/` (status screens: `Screen` texts/layout, `font.rs` bitmap font from
   `font.bin`, baked by `crates/annex/fonts/bake.py`), `annex.desktop` (installed on the Surface in
   `~/.local/share/applications`).

@@ -1,13 +1,44 @@
 # Next session
 
+Updated 2026-12-13 ~20:20 (on the PC): **M5 steps 2 and 3 are built: the Surface sleeps and wakes with the PC, and rtshell shows
+annex over the lock screen** (PLAN 4.8). Committed here; the rtshell part is in surface-rt (not a git repo). Packages not built yet.
+- **First real PC sleep, 2026-12-13 20:16: works** (dev builds on both sides; from both machines' journals, clocks by NTP). PC asked to suspend 20:16:01.29, the Surface's logind
+  suspends at 01.31, its kernel enters suspend at 01.46 (the PC's at 01.60). PC back at 21.76, its Ethernet link at 24.78. The Surface resumed by 27.05, woken by the magic packet
+  (`SDIO wake interrupt`, `the wake filter matched`), LP2, 11 sleeps OK and 0 failed in this boot. Wi-Fi associated 33.31, **video 33.88: 12.1 s after the PC was back, 6.8 s after the
+  Surface was**. annex was shown over the lock, no unlock. Nearly all the time is network: ~3 s PC Ethernet, ~6.3 s Surface Wi-Fi (NetworkManager disconnects and joins again).
+  **One run, the PC asleep for only 20 s**: minutes, hours and overnight are still open. annexd's own log was in the user's terminal, not read.
+- **Protocol 4:** `Sleep`, `Sleeping`, `wake_mac` in `Hello`. Installed packages (annexd 0.1.0-4, annex 0.1.0-3) speak 3: a dev build on one side
+  needs a dev build on the other.
+- **annexd** (`sleep.rs`, `wake.rs`, `session.rs`, `main.rs`), tested in a network namespace with a fake logind and a scripted viewer
+  (`scratch/m5/one.sh`, `cases.sh`): told at once, viewer answers in 0.1 ms (loopback), inhibitor released 66-69 ms after the signal, nearly all of
+  it stopping the pipeline (test source, not KWin). No answer: released after 1068 ms, still woken later. Sleep cancelled after 20 ms: handled, the viewer is woken and
+  reconnects. No viewer: 0.2 ms. Magic packets once a second (102 B, checked), stopped by the reconnect.
+- **annex** (`sleep.rs`, `connection.rs`): unit tests, and the real sleep above.
+- **Settled:** `systemctl suspend` is allowed from a Home-started annex (polkit, `pkcheck` on rtshell's process: suspend yes; over SSH: needs a
+  password). annexd keeps sending for 60 s.
+- **rtshell** (surface-rt `DESKTOP-SHELL.md` "annex over the lock screen"): runs on the Surface as `~/rtshell/rtshell-annex` (before: `rtshell-annex.before-lock-guest`),
+  not packaged. By script: annex stays on screen after a lock, touches reach it at the edges too, no blanking in 40 s (the lock screen alone blanks at 20), bottom swipe / Super / a key ->
+  password screen, Escape or a blank -> annex again, unlock after a swipe -> Home. Another app started while locked, or annex killed: the lock screen. With the PC's video: still on its plane.
+- **To repeat the test:** PC: `systemctl --user stop annexd`, then `ANNEX_LOG=info,annexd::sleep=debug,annexd::wake=debug just daemon`. Surface: "annex (dev)" in Home's All apps
+  (`~/annex/annex`). When it streams, suspend the PC (not while Claude works: its inhibitor blocks it), wait a minute, wake it. Numbers: annexd logs `answered in`, `ready in` and
+  `the viewer is back N s after the PC`; the Surface's side is in `journalctl --user -t annex` and `journalctl -k`.
+- **Watch for:** the PC's answer lost because NetworkManager was faster; a first wake after the PC itself slept (empty neighbour table); Wi-Fi dropping right after the wake (reason 15);
+  a locked PC paints nothing, so annex stays on "Connected to ..." until the PC is unlocked.
+- **Then:** packages (annexd and annex together, rtshell), which need commits and pushes first; remove `~/.local/share/applications/annex-dev.desktop` on the Surface;
+  `just check-mac` on the Mac (`mac/sleep.rs` is new, `main.rs` and `session.rs` changed; not compiled there).
+Before that:
+
 Updated 2026-12-13 ~00:15 (on the PC): **app icon, README header and a Plasma tray icon for annexd** (PLAN 4.3,
 `dist/icons/`, `status.rs`, `tray.rs`), committed; annexd 0.1.0-4 builds with `makepkg`. Tested beside the installed annexd, in a network namespace
 (`unshare -c -n --keep-caps`) with throwaway keys, `ANNEX_TEST_SOURCE=pattern` and the session bus filtered by
 `xdg-dbus-proxy` (no portal prompt): Plasma draws all four icons in the panel's colours; the menu calls (over D-Bus, not
-the mouse) disconnect annex-view, keep it out, let it back in, cancel a pairing question and quit. **Not tried: the Surface itself (that it
-waits while connections are off and comes back), real clicks in the menu, the macOS build** (`session.rs`, `pipeline.rs`,
-`sender.rs` and `main.rs` changed, `mac/tray.rs` is new: run `just check-mac`).
-arch-config's annex pin moves to this commit (0.1.0-4); installing is the user's (`taskpod main.task -r annex`). Before that:
+the mouse) disconnect annex-view, keep it out, let it back in, cancel a pairing question and quit. annexd 0.1.0-4 is installed on the PC; the user confirms the icon and Disconnect / Allow connections
+with the Surface. Right after the first install the icon was blank in the running plasmashell (files fine, `kiconfinder6`
+found them); gone after KDE's `iconChanged` signal and a restart of annexd or plasmashell.
+The user also suspended and woke the Surface: it
+reconnects by itself.
+**Not tried: the macOS build** (`session.rs`, `pipeline.rs`, `sender.rs` and `main.rs` changed, `mac/tray.rs` is
+new: run `just check-mac`). Before that:
 
 Updated 2026-12-12 ~23:05 (on the PC): **the picture no longer jumps on touches near the top or left edge** (0.1.0-3
 of the Surface package). annex never set its xdg window geometry, so it defaulted to the bounds including the circle
