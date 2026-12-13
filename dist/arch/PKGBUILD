@@ -7,7 +7,7 @@
 
 pkgname=annexd
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Use a Surface RT as a wireless monitor: streams a KWin virtual output with NVENC"
 arch=(x86_64)
 license=(MIT)
