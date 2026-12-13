@@ -1,5 +1,18 @@
 # Next session
 
+Updated 2026-12-13 ~21:49 (on the PC): **two causes of lost connections found, both in the Surface's Wi-Fi, not in annex.** Nothing changed in this repo's code.
+- **Every 303 s while streaming: NetworkManager's background scan. Fixed by the user.** The radio is away for ~2.9 s, right at the 3 s silence limit (`control::TIMEOUT_US`), so some
+  scans end the session and others only freeze the picture. Sessions ended 20:37:43, 20:42:45, 20:47:48, 20:52:51; a ping caught the gap at 20:57:51-54, and `iw dev mlan0 scan dump`
+  showed a scan ending at that moment. Source: NetworkManager 1.58.1 `nm_supplicant_config_add_bgscan` sets `simple:30:-65:300` once a connection has seen more than one BSSID
+  (else `simple:30:-70:86400`); `Annex` has two. wpa_supplicant `bgscan_simple.c` starts the timer at the association.
+  Fix on the Surface: `802-11-wireless.bssid` set to the 5 GHz radio in use, on the connection `Annex` (NetworkManager then sets no bgscan). Checked for 11 minutes: 3289 of 3289 pings, max 63 ms, no scan.
+  **The price:** the Surface joins only that radio; with a new access point, clear or change it. A manual scan (rtshell's Control Center) may still freeze the picture: not tested.
+- **~3 s after joining the Wi-Fi (also after a wake): reason 15, a race in the `mwifiex` driver.** The key is given to the chip before message 4 of the handshake. 19 of 157 joins; costs
+  ~6 s for a second join, ~10 s until the video is back. Traced: key first in 7 of 7 failed joins, message 4 first in 40 of 40 good ones. **Fixed by patch 0041 in kernel 13,
+  installed on the Surface: 0 of 40 rejoins failed** (kernel 12: 7 of 40); video back 1.8 s (median) after annex noticed the loss. Details: surface-rt `notes/26-wake-on-wlan.md`, last
+  section. Not tried yet: a real sleep and wake on kernel 13.
+Before that:
+
 Updated 2026-12-13 ~20:20 (on the PC): **M5 steps 2 and 3 are built: the Surface sleeps and wakes with the PC, and rtshell shows
 annex over the lock screen** (PLAN 4.8). Committed here; the rtshell part is in surface-rt (not a git repo). Packages not built yet.
 - **First real PC sleep, 2026-12-13 20:16: works** (dev builds on both sides; from both machines' journals, clocks by NTP). PC asked to suspend 20:16:01.29, the Surface's logind
