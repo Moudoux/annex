@@ -49,6 +49,9 @@ general screen-sharing tool.
   then sent to the PC and injected through the RemoteDesktop portal (libei).
 - **Tray icon.** On Plasma, annexd's tray icon shows whether a device is connected. Its menu shows the frame rate,
   bitrate and connection time, and disconnects: the PC then can't be found until you allow connections again.
+- **Sleep and wake.** When the PC goes to sleep while the Surface is connected, the Surface goes to sleep too. When the
+  PC wakes, it wakes the Surface over Wi-Fi with magic packets, and the picture comes back by itself. A lost connection
+  never puts the Surface to sleep. With rtshell, annex stays visible over the Surface's lock screen; leaving it needs the password.
 - **No configuration.** No config files, and no IP addresses or ports to type. Environment variables exist
   only for debugging.
 
@@ -63,8 +66,10 @@ Working end to end over 5 GHz Wi-Fi. Numbers measured on the device:
 - touch reaches the PC in 0.3-2.5 ms median
 - the Surface app uses about 13-20 % of one core
 
-Status screens, reconnects after the daemon restarts or the PC sleeps, a systemd user unit and packages are
-done.
+Status screens, reconnects after the daemon restarts, a systemd user unit and packages are done.
+
+Sleeping and waking with the PC is new: in the first real test, with the PC asleep for 20 s, the picture was back about
+12 s after the PC woke. Longer sleeps are untested.
 
 Not done yet: following the Surface's rotation (portrait mode).
 
@@ -78,7 +83,7 @@ Not done yet: following the Surface's rotation (portrait mode).
 
 **Or a Mac** (experimental, without touch)
 - Apple silicon with a recent macOS (tested on macOS 27.2). `just mac-install` installs `annexd.app` and starts it at login; it needs the
-  Screen Recording permission. The virtual monitor uses a private macOS API.
+  Screen Recording permission. The virtual monitor uses a private macOS API. The Surface doesn't sleep and wake with a Mac.
 
 **Surface RT**
 - Linux with a kernel that has the `tegra_vde` decoder driver.
@@ -89,6 +94,8 @@ The Surface side comes from a separate project and isn't published here.
 **Network**
 - Both devices on the same LAN.
 - The PC must accept TCP 47801 from the LAN and be allowed to send UDP broadcasts.
+- To wake the Surface with the PC: wake on WLAN (magic packet) turned on for the Surface's Wi-Fi connection, with a kernel
+  that supports it, and proxy ARP on the access point, so the PC can still reach the Surface while it sleeps.
 
 ## Building
 
