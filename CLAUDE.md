@@ -25,7 +25,7 @@ Cargo workspace (PLAN.md section 5):
   notification), `status.rs` (what the tray says; pure logic), `tray.rs` (StatusNotifierItem + dbusmenu by hand on zbus),
   `sleep.rs` (logind: the PC sleeps or is back; PLAN 4.8), `wake.rs` (magic packets to the Surface it put to sleep),
   `input.rs` (portal + libei touch), `beacon.rs`, `testsrc.rs` (debug source).
-  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast`, `sleep` (no events), `tray` (only logs) with the same
+  macOS: `src/mac/` has `capture`, `encode`, `input` (touch ignored), `notify`, `screencast`, `sleep` (IOKit), `tray` (menu bar item; keeps the main thread, the daemon runs on another) with the same
   interfaces (PLAN 4.7); a change to one side's interface needs the other.
 - `crates/annex-view`: x86 test viewer (FFmpeg software decode, sctk window), plain threads like
   the Surface app will be.

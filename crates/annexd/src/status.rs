@@ -1,11 +1,21 @@
 //! What annexd is doing, for the tray icon (PLAN 4.3): whether it takes connections, who is
 //! connected, and the texts that say so. No I/O.
-// The macOS build has no tray yet (mac/tray.rs only logs the title).
-#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// What this computer is called, and where the pairing question appears on it.
+const HOST: &str = if cfg!(target_os = "macos") {
+    "Mac"
+} else {
+    "PC"
+};
+const QUESTION: &str = if cfg!(target_os = "macos") {
+    "alert"
+} else {
+    "notification"
+};
 
 /// Whether annexd takes connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +144,8 @@ impl Status {
         !self.paused() && matches!(self.viewer, Viewer::Connected { .. })
     }
 
+    /// The theme icon's name (Plasma; mac/tray.rs draws its own).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn icon(&self) -> &'static str {
         match self.viewer {
             _ if self.paused() => "annex-paused-symbolic",
@@ -154,10 +166,10 @@ impl Status {
 
     pub fn detail(&self, now: Instant) -> String {
         match &self.viewer {
-            _ if self.paused() => "Devices can't find this PC".into(),
+            _ if self.paused() => format!("Devices can't find this {HOST}"),
             Viewer::None => "Open annex on the Surface to connect".into(),
             Viewer::Pairing { code, .. } => {
-                format!("Code {code:04}: answer the notification")
+                format!("Code {code:04}: answer the {QUESTION}")
             }
             Viewer::Connected { since, .. } => {
                 let up = duration(now.saturating_duration_since(*since));

@@ -47,7 +47,7 @@ general screen-sharing tool.
   Skipped and repeated vblanks are counted.
 - **Touch.** Each touch gets a circle drawn on the Surface at once, without waiting for the PC. The touch is
   then sent to the PC and injected through the RemoteDesktop portal (libei).
-- **Tray icon.** On Plasma, annexd's tray icon shows whether a device is connected. Its menu shows the frame rate,
+- **Tray icon.** annexd's icon in the Plasma tray or the Mac's menu bar shows whether a device is connected. Its menu shows the frame rate,
   bitrate and connection time, and disconnects: the PC then can't be found until you allow connections again.
 - **Sleep and wake.** When the PC goes to sleep while the Surface is connected, the Surface goes to sleep too. When the
   PC wakes, it wakes the Surface over Wi-Fi with magic packets, and the picture comes back by itself. A lost connection
@@ -83,7 +83,7 @@ Not done yet: following the Surface's rotation (portrait mode).
 
 **Or a Mac** (experimental, without touch)
 - Apple silicon with a recent macOS (tested on macOS 27.2). `just mac-install` installs `annexd.app` and starts it at login; it needs the
-  Screen Recording permission. The virtual monitor uses a private macOS API. The Surface doesn't sleep and wake with a Mac.
+  Screen Recording permission. The virtual monitor uses a private macOS API.
 
 **Surface RT**
 - Linux with a kernel that has the `tegra_vde` decoder driver.

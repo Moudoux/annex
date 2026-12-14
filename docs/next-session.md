@@ -1,5 +1,16 @@
 # Next session
 
+Updated 2026-12-14 ~19:20 (on the Mac): **macOS has the menu bar item and sleeps and wakes the Surface** (PLAN 4.7; `mac/tray.rs`, `mac/sleep.rs`,
+new crates `objc2-app-kit` and `objc2-io-kit`). Touch stays off there (user's decision).
+- **Why the Mac no longer connected:** the installed /Applications/annexd.app was from 2026-12-12 and spoke protocol 3, the Surface 4; the version is in
+  the Noise prologue, so the Surface closes during the handshake, ~4 times a second. `just mac-install` fixes it.
+- **Tested:** `just check-mac`; a scripted viewer on loopback streams from the test source; `mac/tray.rs` in a harness: texts and icons of the four
+  states, and the toggle, Quit and log-out path send the right command.
+- **Installed on the Mac** (`just mac-install`, same certificate, permission kept): the Surface connected within 0.1 s of the start and streams, 0 send errors.
+- **Not tested:** the item in the real menu bar with the mouse, a real sleep and wake of the Mac, the Linux build of the
+  changed `main.rs` and `status.rs` (run `just check` on the PC).
+Before that:
+
 Updated 2026-12-14 ~07:35 (on the PC): **first overnight sleep: the Surface didn't wake, because the access point changed channel at 03:02.** Fixed the same evening, the next night is the test.
 - **Measured** (both journals, UniFi's client history): asleep 23:05:53 on channel 104. UniFi: disconnected 03:02. The Surface woke from that by itself at 03:03:02 (`SDIO wake interrupt`,
   although only the magic-packet trigger is set), NetworkManager was ready at 03:03:07 but never started a join. rtshell's idle suspend put it back to sleep at 03:13:02 without Wi-Fi:

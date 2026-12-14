@@ -101,10 +101,16 @@ fn stderr_is_journal() -> bool {
 
 fn main() {
     init_logging();
-    if let Err(e) = run() {
+    exit(run());
+}
+
+/// End the process; a failure makes systemd or launchd start annexd again.
+fn exit(r: Result<()>) -> ! {
+    if let Err(e) = r {
         error!("{e}");
         std::process::exit(1);
     }
+    std::process::exit(0)
 }
 
 fn run() -> Result<()> {
@@ -112,9 +118,16 @@ fn run() -> Result<()> {
     {
         ffmpeg_next::init()?;
         pipewire::init();
+        daemon()
     }
     #[cfg(target_os = "macos")]
-    screencast::init();
+    {
+        screencast::init();
+        tray::run_app(daemon)
+    }
+}
+
+fn daemon() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

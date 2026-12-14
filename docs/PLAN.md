@@ -268,7 +268,7 @@ PC (annexd)                                          Surface (annex)
   **Disconnect turns connections off**: the Surface reconnects by itself within a second of a `Bye`, so annexd also
   closes the control port and stops the beacon until "Allow connections". To the Surface that looks like a PC
   that is off (no wire change). Not remembered: annexd starts with connections on. Quit is a clean exit, so systemd
-  doesn't restart it before the next login. macOS has no icon (`mac/tray.rs` only logs).
+  doesn't restart it before the next login. macOS: 4.7.
 
 ### 4.4 Surface app (`annex`)
 
@@ -405,10 +405,10 @@ PC (annexd)                                          Surface (annex)
 
 `annexd` also runs on a Mac (Apple silicon; added 2026-12-12; written for macOS 14.4+, tested only on
 27.2, M1 Pro). Protocol, session, sender and the Surface app are the same; the platform modules
-(`capture`, `encode`, `input`, `notify`, `screencast`) have macOS versions with the same interfaces
+(`capture`, `encode`, `input`, `notify`, `screencast`, `sleep`, `tray`) have macOS versions with the same interfaces
 in `crates/annexd/src/mac/`, chosen in `main.rs`.
 
-- **No touch** (decided 2026-12-12): macOS has no public multi-touch injection. Touches are ignored;
+- **No touch** (decided 2026-12-12, confirmed 2026-12-14: no mouse emulation either): macOS has no public multi-touch injection. Touches are ignored;
   the Surface still draws its circles.
 - Monitor: `CGVirtualDisplay`, a private CoreGraphics class, looked up at run time. The reported size
   is 320x180 mm (108 ppi): with the real 235 mm macOS picks a scaled 1024x576 mode. macOS remembers
@@ -428,6 +428,12 @@ in `crates/annexd/src/mac/`, chosen in `main.rs`.
   Signed with a certificate (`ANNEX_SIGN`) it survives rebuilds; ad hoc it doesn't.
 
 - Start: a LaunchAgent in the login session, restarted after failures only (like the systemd unit).
+- Menu bar item (`mac/tray.rs`, added 2026-12-14): the states, texts and entries of the Plasma tray icon (4.3, `status.rs`). Template
+  images drawn in code with the shapes of `dist/icons`; only a pairing question is coloured (orange). AppKit needs the main
+  thread, so `tray::run_app` keeps it and the daemon (tokio) runs on its own thread, whose end ends the process. An activity
+  (`UserInitiatedAllowingIdleSystemSleep`) keeps App Nap away and lets the Mac sleep. Logging out ends the sessions first.
+- Sleep and wake (4.8, `mac/sleep.rs`, added 2026-12-14): `IORegisterForSystemPower`. macOS waits for annexd's answer to "will sleep"
+  (up to 30 s), which takes the place of logind's inhibitor; idle sleep is always allowed.
 
 ### 4.8 Sleeping and waking with the PC
 
@@ -464,8 +470,7 @@ PC goes to sleep, it sleeps too, and it wakes when the PC wakes, without an unlo
   are updated together.
 - **Security:** the sleep message travels in the Noise session, so only a paired PC can send it. Magic packets aren't
   authenticated: any device on the LAN can wake the Surface, which shows nothing but its lock screen or annex.
-- Not covered: a Surface that went to sleep by itself (power button, idle) isn't woken. macOS (4.7): the Mac's annexd says nothing
-  when it sleeps (`mac/sleep.rs` is a stub).
+- Not covered: a Surface that went to sleep by itself (power button, idle) isn't woken. macOS does the same (4.7).
 
 ## 5. Layout
 
