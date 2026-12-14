@@ -1,5 +1,23 @@
 # Next session
 
+Updated 2026-12-14 ~07:35 (on the PC): **first overnight sleep: the Surface didn't wake, because the access point changed channel at 03:02.** Fixed the same evening, the next night is the test.
+- **Measured** (both journals, UniFi's client history): asleep 23:05:53 on channel 104. UniFi: disconnected 03:02. The Surface woke from that by itself at 03:03:02 (`SDIO wake interrupt`,
+  although only the magic-packet trigger is set), NetworkManager was ready at 03:03:07 but never started a join. rtshell's idle suspend put it back to sleep at 03:13:02 without Wi-Fi:
+  `Can not configure WOWLAN in disconnected state`, so nothing could wake it. PC back 07:26:43, 60 s of magic packets, no ARP answer (the access point answers only for connected clients).
+  Power button 07:30:23 -> joined at 07:30:27, now on channel 120 (5600 MHz) -> video 07:30:29. Sleeps since then: 2 OK, 0 failed. The sleep itself is fine.
+- **Guess, fits the times:** the nightly "Channel AI Optimization" (03:00) moved the radio to channel 120, a weather-radar channel, where EU rules make an access point listen for
+  10 minutes before it sends. The Surface gave up just about when that ended. Not checked in the access point's own log.
+- **The group key renewal is not the cause:** the connection held for almost 4 h asleep.
+- **Fix (~19:05): the dark wait** (PLAN 4.8; rtshell `wait.rs`, surface-rt `DESKTOP-SHELL.md` "The dark wait"). The channel optimisation stays on (user's decision). In annex only the
+  sticking changed: 35 minutes of awake time after a sleep, a tap on "Reconnecting" ends it.
+- **Tested on the Surface** by script: a tap and the PC coming back turn the screen on; without a PC it suspended after 61 s, woke from a magic packet, screen on 5.8 s later.
+  Not tested: from a real PC sleep, and a wait without Wi-Fi (unit tests only).
+- **Installed by hand, not packaged:** `~/rtshell/rtshell`, `~/annex/annex`, and `~/.local/share/applications/annex.desktop` that starts it. After a good night: build both packages
+  (annex's needs this commit pushed), then delete those three.
+- **After the night, look at** `grep wait: ~/.local/state/rtshell/rtshell.log` on the Surface (UTC): when the Wi-Fi went and came back, and whether scans saw networks meanwhile.
+  That also settles the 10-minute guess above.
+Before that:
+
 Updated 2026-12-13 ~21:49 (on the PC): **two causes of lost connections found, both in the Surface's Wi-Fi, not in annex.** Nothing changed in this repo's code.
 - **Every 303 s while streaming: NetworkManager's background scan. Fixed by the user.** The radio is away for ~2.9 s, right at the 3 s silence limit (`control::TIMEOUT_US`), so some
   scans end the session and others only freeze the picture. Sessions ended 20:37:43, 20:42:45, 20:47:48, 20:52:51; a ping caught the gap at 20:57:51-54, and `iw dev mlan0 scan dump`

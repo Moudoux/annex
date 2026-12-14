@@ -70,7 +70,10 @@ impl Screen {
     pub fn tap_retries(&self) -> bool {
         matches!(
             self,
-            Screen::Rejected { .. } | Screen::Busy { .. } | Screen::Failed { .. }
+            Screen::Searching { pc: Some(_) }
+                | Screen::Rejected { .. }
+                | Screen::Busy { .. }
+                | Screen::Failed { .. }
         )
     }
 
@@ -128,6 +131,7 @@ impl Screen {
             Screen::Searching { pc: Some(pc) } => vec![
                 h(format!("Reconnecting to {}\u{2026}", name(pc))),
                 b("Waiting for the PC: is it awake, and is annexd running?"),
+                b("Tap to look for another PC."),
             ],
             Screen::Choose { .. } => vec![h("Which PC?".into())],
             Screen::Connecting { pc } => vec![h(format!("Connecting to {}\u{2026}", name(pc)))],

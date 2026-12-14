@@ -431,7 +431,7 @@ in `crates/annexd/src/mac/`, chosen in `main.rs`.
 
 ### 4.8 Sleeping and waking with the PC
 
-Agreed with the user 2026-12-13, built the same day; the first real PC sleep (20 s) worked, longer ones are untested. If the Surface is connected when the
+Agreed with the user 2026-12-13, built the same day; real PC sleeps of up to 9 minutes worked. The first night (2026-12-13) didn't: see "dark wait". If the Surface is connected when the
 PC goes to sleep, it sleeps too, and it wakes when the PC wakes, without an unlock.
 
 - **Sleep, PC side** (`sleep.rs`, `session.rs`): annexd listens to logind's `PrepareForSleep` on the system bus and holds a `delay`
@@ -449,9 +449,14 @@ PC goes to sleep, it sleeps too, and it wakes when the PC wakes, without an unlo
   15). After that it stays remembered: the PC's next wake tries again. No root needed.
   **Unicast, not broadcast** (measured 2026-12-13): the Wi-Fi chip ignores broadcasts while the Surface sleeps. A sleeping Surface answers
   no ARP, so the access point needs proxy ARP (UniFi: a setting of the Wi-Fi network); without it the PC can't reach the Surface.
-- After a sleep annex sticks to this PC for 30 s of awake time instead of 10, so it doesn't take the Mac while the PC's network comes back.
+- **Dark wait** (rtshell `wait.rs`, 2026-12-14): the Surface also wakes when the access point drops it (a nightly channel change), and asleep without Wi-Fi nothing
+  can wake it. So after a sleep the PC asked for it comes back with the screen off until annex has the PC (its idle inhibitor tells rtshell). With Wi-Fi but no PC it
+  sleeps again after 60 s; without Wi-Fi after 30 minutes. Any input ends the wait. Chosen over a fixed channel and over a 2.4 GHz fallback profile: the access
+  point may keep choosing its channel.
+- After a sleep annex sticks to this PC for 35 minutes of awake time instead of 10 s (longer than the dark wait): another PC must not take the Surface while this one
+  sleeps. A tap on "Reconnecting" ends it.
 - **Depends on wake on WLAN**: works since the Surface's kernel 7.0.1-12 (2026-12-13, 7 of 7 logged wakes after 1-2 min asleep; back on
-  Wi-Fi after ~5 s, once 12.6 s). Longer sleeps were not tested (user's decision): surface-rt `notes/26-wake-on-wlan.md`.
+  Wi-Fi after ~5 s, once 12.6 s). Asleep, it held the connection for almost 4 h (2026-12-13): surface-rt `notes/26-wake-on-wlan.md`.
 - **Lock screen:** rtshell locks before every sleep, and shows annex over the lock screen (surface-rt `DESKTOP-SHELL.md` "annex over
   the lock screen"): touch works, leaving annex needs the unlock, every time and not only after a sleep the PC asked for. An
   explicit lock (Super+L) shows the lock screen.

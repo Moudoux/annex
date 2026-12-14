@@ -19,7 +19,7 @@
 //!
 //! With several PCs running annexd the user chooses ([`net::discover`]). A lost stream, or a
 //! PC that is busy or failed, sticks to that PC for [`STICK_FOR`] before any other is
-//! considered, so restarting annexd never asks; a tap on Busy/Failed ends that at once.
+//! considered, so restarting annexd never asks; a tap on Reconnecting/Busy/Failed ends that at once.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,9 +55,11 @@ const PAIRING_TIMED_OUT: Duration = Duration::from_secs(59);
 const KEEP_SCREEN: Duration = Duration::from_secs(3);
 /// Only the PC just streamed from (or tried) is taken for this long; then any PC is.
 const STICK_FOR: Duration = Duration::from_secs(10);
-/// The same after going to sleep with the PC: this clock stands still while we sleep, but our
-/// Wi-Fi takes 5-13 s to come back, and another PC may be in sight before this one.
-const STICK_AFTER_SLEEP: Duration = Duration::from_secs(30);
+/// The same after going to sleep with the PC (this clock stands still while we sleep). If we
+/// wake without it, because the Wi-Fi dropped us, rtshell waits up to 30 min for the Wi-Fi with
+/// the screen off: another PC in sight must not take us then, the one that sleeps couldn't
+/// wake us any more. A tap ends it.
+const STICK_AFTER_SLEEP: Duration = Duration::from_secs(35 * 60);
 /// PCs remembered for direct tries.
 const MAX_RECENT: usize = 4;
 
