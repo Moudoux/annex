@@ -212,7 +212,6 @@ pub fn run(
     // The last refusal was a pairing timeout (a retry is refused at once, without asking).
     let mut timed_out = false;
     while !shared.stop.load(Ordering::Acquire) {
-        let searching = Screen::Searching { pc: lost.clone() };
         let slow_after = if retrying {
             KEEP_SCREEN
         } else {
@@ -233,7 +232,14 @@ pub fn run(
             &mut |e| match e {
                 Event::Searching => {
                     asked = false;
-                    ui.show(searching.clone());
+                    ui.show(Screen::Searching { pc: lost.clone() });
+                }
+                Event::AnyPc => {
+                    // Forget the lost PC here too, or the next search would stick to it again.
+                    lost = None;
+                    prefer = None;
+                    chosen = None;
+                    ui.show(Screen::Searching { pc: None });
                 }
                 Event::Choose(pcs) => {
                     asked = true;
@@ -260,8 +266,10 @@ pub fn run(
             chosen = pc.key;
             ui.show(Screen::Connecting { pc: name.clone() });
         }
-        // Errors don't extend the time (a PC that always fails must not keep the others out).
-        if let Some(key) = pc.key
+        // Stick only to a PC the user chose or whose stream was lost: one merely in sight may
+        // always fail, and must not keep the others out. Errors don't extend the time.
+        if (asked || lost.is_some())
+            && let Some(key) = pc.key
             && prefer.is_none_or(|(k, until)| k != key || Instant::now() >= until)
         {
             prefer = Some((key, Instant::now() + STICK_FOR));

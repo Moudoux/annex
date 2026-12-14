@@ -47,6 +47,8 @@ pub struct Choice {
 pub enum Event {
     /// Nothing in sight (for `slow_after`, or the PCs on offer have all gone).
     Searching,
+    /// The user tapped: any PC will do now, not only `prefer`.
+    AnyPc,
     /// Several PCs: the user must choose (again whenever the list changes).
     Choose(Vec<Choice>),
 }
@@ -259,10 +261,11 @@ fn discover_on(
     // An answer to an earlier question doesn't count.
     let _ = chosen();
     while !s.stop.load(Ordering::Acquire) {
-        if s.retry.swap(false, Ordering::AcqRel) && prefer.take().is_some() {
+        if s.retry.swap(false, Ordering::AcqRel) {
             info!("tapped: looking for any PC");
+            prefer = None;
             slow_called = true;
-            event(Event::Searching);
+            event(Event::AnyPc);
         }
         prefer = prefer.filter(|(_, until)| Instant::now() < *until);
         let only = prefer.map(|(key, _)| key);
@@ -637,10 +640,26 @@ mod tests {
                 prefer: Some((A, until)),
                 ..n.search(&[])
             };
-            let pc = discover_on(&n.sock, &s, &mut |_| {}, &mut || None)
+            let mut told = false;
+            let mut event = |e| told |= matches!(e, Event::AnyPc);
+            let pc = discover_on(&n.sock, &s, &mut event, &mut || None)
                 .unwrap()
                 .unwrap();
             assert_eq!(pc.key, Some(B));
+            assert_eq!(told, tap);
         }
+    }
+
+    #[test]
+    fn a_tap_is_told_without_a_preference_too() {
+        let n = Net::new("tap");
+        n.beacon(B, "mac", 1002);
+        n.retry.store(true, Ordering::Release);
+        let mut told = 0;
+        let mut event = |e| told += u32::from(matches!(e, Event::AnyPc));
+        discover_on(&n.sock, &n.search(&[]), &mut event, &mut || None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(told, 1);
     }
 }

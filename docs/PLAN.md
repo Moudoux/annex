@@ -119,7 +119,8 @@ PC (annexd)                                          Surface (annex)
   Several: the "Which PC?" screen, a card per PC (last used first, then paired, then new; at most 5), a tap
   connects. A PC not heard for 5 s leaves the list; if one is left, it is taken. After a lost stream, or while a PC is
   busy or failing, only that PC is considered for 10 s, so an annexd restart never asks; a tap on the
-  Busy/Failed screen ends that. Beacons are unauthenticated: a fake one can make the question appear, nothing more.
+  Reconnecting/Busy/Failed screen ends that for good (the screen then says "Looking for your PC"), and a PC that was
+  merely in sight and fails to connect isn't stuck to (2026-12-14). Beacons are unauthenticated: a fake one can make the question appear, nothing more.
   The cost is launch time: ~1.7 s to the first frame instead of ~0.6 s.
 - Control channel: TCP, `TCP_NODELAY`, Noise `XX` handshake (x25519, ChaCha20-Poly1305,
   BLAKE2s) with static keys on both sides.
@@ -308,7 +309,7 @@ PC (annexd)                                          Surface (annex)
   rtshell's state) stay as debug options; `annex --replay TRACE` simulates those two on recorded traces
   (`--trace`), `scratch/m4/sim/sim3.py` the callback-driven ones with rtshell's measured commit handling. A
   buffer the display holds is never decoded into: a capture buffer goes back to V4L2 use only after
-  `wl_buffer.release` (11 capture buffers). Lower latency would need a quieter Wi-Fi channel, or rtshell to
+  `wl_buffer.release` (11 capture buffers then; 12 since 2026-12-14, room for 4 reference frames whatever the first PC's encoder uses). Lower latency would need a quieter Wi-Fi channel, or rtshell to
   render late in the vblank interval (surface-rt).
 - 1366 isn't a multiple of 16: the stream is coded at 1376x768 with SPS cropping to 1366;
   the Wayland buffer uses a viewport or the crop (checked in milestone 0).

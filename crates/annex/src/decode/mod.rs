@@ -33,6 +33,9 @@ const OUTPUT_BUFFERS: usize = 2;
 /// waiting for their vblank (mailbox now, the playout queue later). A buffer the display
 /// holds is not decoded into until rtshell releases it.
 const EXTRA_CAPTURE: usize = 8;
+/// Reference frames there is always room for. The buffers outlive a session, and the next PC's
+/// encoder may use more references than the first one's (macOS 1, NVENC 3).
+const MIN_REFS: usize = 4;
 const BUF_FLAG_ERROR: u32 = 0x40;
 
 fn ck<T>(r: nix::Result<T>, what: &'static str) -> Result<T> {
@@ -455,7 +458,7 @@ impl Decoder {
             if s.sps.coded_size() != sps.coded_size() || s.sps.crop != sps.crop {
                 return Err("the stream changed its picture size".into());
             }
-            if sps.max_num_ref_frames > s.sps.max_num_ref_frames {
+            if usize::from(sps.max_num_ref_frames) > s.caps.len() - EXTRA_CAPTURE {
                 return Err("the stream needs more reference frames".into());
             }
             s.sps = sps;
@@ -585,7 +588,7 @@ impl Decoder {
             out.push((fd, map));
         }
 
-        let ncap = usize::from(sps.max_num_ref_frames) + EXTRA_CAPTURE;
+        let ncap = usize::from(sps.max_num_ref_frames).max(MIN_REFS) + EXTRA_CAPTURE;
         if ncap > 32 {
             return Err(format!("{ncap} capture buffers: the display's mask holds 32").into());
         }

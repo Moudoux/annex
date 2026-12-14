@@ -1,5 +1,19 @@
 # Next session
 
+Updated 2026-12-14 ~19:22 (on the PC): **switching from the Mac to the PC: annex quit, and taps did nothing. Both fixed, and switching both
+ways works on the Surface.** Uncommitted; the package there (0.1.0-5) lacks them, the new build is `~/annex/annex` (starts and streams from the PC, 12 buffers).
+- **The crash** (Surface journal 19:18:30, `decode frame 0: the stream needs more reference frames`): the decoder's buffers outlive a session and were
+  sized by the first stream. The Mac's has 1 reference frame (9 buffers), the PC's 3 (11), and that was a fatal error. It hit every switch from the Mac to the PC (the limit followed the latest stream).
+  Now there is always room for 4 (`MIN_REFS` in `decode/mod.rs`, 12 buffers). From the driver's source (7.0.1, `tegra-vde/h264.c`): it never reads
+  `max_num_ref_frames` and takes the SPS anew with every frame.
+- **The taps** (19:08:48-51, 3 taps logged): a tap ended the 10 s of sticking only inside that one search, the next one stuck again; after the 10 s it was ignored;
+  and the screen kept saying "Reconnecting to ...". Now a tap forgets the lost PC (`Event::AnyPc`) and the screen says "Looking for your PC". A PC that was only
+  in sight and fails to connect no longer keeps the others out for 10 s.
+- **Tested:** `just check`; on the Surface by the user, one annex process (19:22): PC -> Mac, video back 2.0 s after the stream ended, Mac -> PC 4.8 s
+  (3.4 s of it until the PC's beacon was heard), a tap each time. **Not tested:** a start with the Mac first, and "Which PC?" with both real computers.
+- **Open:** a PC with another protocol version (the old Mac app, 19:08-19:17) fails in the handshake ~4 times a second and the screen only says "Looking for your PC".
+Before that:
+
 Updated 2026-12-14 ~19:20 (on the Mac): **macOS has the menu bar item and sleeps and wakes the Surface** (PLAN 4.7; `mac/tray.rs`, `mac/sleep.rs`,
 new crates `objc2-app-kit` and `objc2-io-kit`). Touch stays off there (user's decision).
 - **Why the Mac no longer connected:** the installed /Applications/annexd.app was from 2026-12-12 and spoke protocol 3, the Surface 4; the version is in
