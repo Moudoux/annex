@@ -117,7 +117,7 @@ fake second one (beacons on the Surface's loopback, nothing listening): question
 tapping the fake one -> "didn't answer", a tap there -> asked again -> archlinux tapped -> first frame 320 ms later.
 One PC: taken after 1303-1351 ms, launch -> first frame 1697-1773 ms (was ~610 ms: the price of looking for others).
 `just check` passes. **Not tried: the real Mac; a lost stream with both in sight** (unit tested).
-Packages pinned to this commit: annexd 0.1.0-3 (arch-config; annexd itself is unchanged since -2) and annex 0.1.0-2
+Packages pinned to this commit: annexd 0.1.0-3 (system-config; annexd itself is unchanged since -2) and annex 0.1.0-2
 (surface-rt `build/repo/annex/PKGBUILD`). Until the user installs the latter, Home starts 0.1.0-1 without this.
 The Surface now runs kernel 7.0.1-8 (8 bits per colour). Before that:
 
@@ -181,9 +181,9 @@ upgrades. PC: `taskpod main.task -r annex` (user). Since then, `8d10459` added a
 
 Updated 2026-12-12 ~18:30: **M4 step 4 committed (the commit "M4 step 4: PKGBUILDs ..."), pushed to the new
 public repo github.com/Moudoux/annex** (remote `origin`, HTTPS; history rewritten to the noreply author first, see the
-"M4 step 4" block). Both package pins (arch-config `arch/versions.yaml` `github.annex.commit`, surface-rt
+"M4 step 4" block). Both package pins (system-config `arch/versions.yaml` `github.annex.commit`, surface-rt
 `build/repo/annex/PKGBUILD` `_commit`) = that commit; both packages build from GitHub. Next: the user applies
-`taskpod main.task -r annex` (PC) and runs install-annex.sh (Surface) after make-repo.sh; arch-config changes are
+`taskpod main.task -r annex` (PC) and runs install-annex.sh (Surface) after make-repo.sh; system-config changes are
 uncommitted. Before that:
 
 Updated 2026-12-12 ~18:05: **the elastic FIFO is committed as the default, with 10 s / 1.5x (decided by the
@@ -213,7 +213,7 @@ uncommitted** (block "M4 step 2" under "Start here"). Next: step 3 (loss and rec
 
 Updated 2026-12-12 ~16:05: **M4 step 1 built and tested, uncommitted** (block "M4 step 1" under "Start here"):
 `dist/annexd.service`, annexd stops cleanly on SIGTERM (Bye to the viewer). Not installed: the unit is
-installed and enabled with the step 4 package (arch-config `user-service annexd.service`). Next: step 2
+installed and enabled with the step 4 package (system-config `user-service annexd.service`). Next: step 2
 (`annex --stats`). Before that:
 
 Updated 2026-12-12 ~12:45: **the user chose M4 polish; rotation is postponed until the user brings it up**
@@ -264,7 +264,7 @@ desk (see "M2" below). M1 done the same day.
   (also set as this repo's `user.email`) and re-signed with Claude's signing key (they were signed with the user's key;
   rewriting drops signatures); committer dates = author dates. A bundle of the old history is in
   `scratch/pre-rewrite.bundle`. History scanned first: no keys, tokens or personal addresses in files or messages.
-  Since the repo is on GitHub, both packages fetch from it: arch-config's `github` template is unchanged (the `url=`
+  Since the repo is on GitHub, both packages fetch from it: system-config's `github` template is unchanged (the `url=`
   parameter below was reverted), the Surface PKGBUILD's source is `git+https://github.com/Moudoux/annex.git`.
 - **Licence**: `LICENSE` (MIT, "Copyright (c) 2026 Alex"; Cargo already said MIT) and `crates/annex/fonts/OFL.txt`
   (see below). `annex.desktop` now has `Exec=/usr/bin/annex` (the package's path; dev runs over SSH don't use it).
@@ -272,7 +272,7 @@ desk (see "M2" below). M1 done the same day.
   rust-toolchain.toml): `/usr/bin/annexd`, `/usr/lib/systemd/user/annexd.service`, the licence. depends glibc gcc-libs
   ffmpeg pipewire nvidia-utils kwin xdg-desktop-portal-kde; makedepends cargo clang; `!lto`. `makepkg -f` here:
   57 s, tests pass, NEEDED libavutil/libavcodec/libpipewire/libgcc_s/libc. makepkg output is gitignored.
-- **arch-config** (uncommitted, next to its earlier uncommitted annex firewall + OpenSnitch changes, which `-D`
+- **system-config** (uncommitted, next to its earlier uncommitted annex firewall + OpenSnitch changes, which `-D`
   shows as already applied): `kde.task` task `annex` (github annex ... `path=dist/arch pkg=annexd` +
   `user-service annexd.service`); `versions.yaml` `github.annex` 0.1.0-1 + the step 4 commit. `taskpod main.task --check` valid; `-D -r annex` shows the build
   and `systemctl --user enable --now annexd.service`. Note: `enable --now` starts annexd at once: stop any
@@ -291,7 +291,7 @@ desk (see "M2" below). M1 done the same day.
   annex` (user, sudo) -> check `systemctl --user status annexd`, `pacman -Ql annexd`, a session from the Surface.
   Surface: `build/repo/check-updates.sh` (SAFE), `make-repo.sh`, copy `surface/` + `install-annex.sh` to
   `/tmp/pkgs/srt/` (REBUILD.md), user runs `sudo sh /tmp/pkgs/srt/install-annex.sh`, removes the hand-installed
-  .desktop, launches annex from Home. Commit arch-config and surface-rt changes is the user's call.
+  .desktop, launches annex from Home. Commit system-config and surface-rt changes is the user's call.
 
 **M4 step 4 handoff (2026-12-12 ~18:10).** PLAN 7 M4.4: PKGBUILDs. State: master at `ffa6549`
 (elastic FIFO default), clean apart from this block; no remote. What step 4 covers, from PLAN and earlier notes:
@@ -302,9 +302,9 @@ desk (see "M2" below). M1 done the same day.
   baked bitmaps and isn't added yet (`bake.py` already refers to `fonts/OFL.txt`). A local copy is on this PC in
   `/usr/share/licenses/noto-fonts/LICENSE` (check it is the OFL 1.1 text for Noto Sans). The annex package
   installs it under `/usr/share/licenses/annex/`.
-- **PC package (annexd + `dist/annexd.service`)** through arch-config (`~/Documents/Code/arch-config`, its
+- **PC package (annexd + `dist/annexd.service`)** through system-config (`~/Documents/Code/system-config`, its
   CLAUDE.md applies; taskpod tasks under `arch/`): build annexd, install `/usr/bin/annexd` and the user unit,
-  enabled at login (step 1 noted "arch-config `user-service annexd.service`"). `systemd-analyze --user verify` on
+  enabled at login (step 1 noted "system-config `user-service annexd.service`"). `systemd-analyze --user verify` on
   the unit only complained that `/usr/bin/annexd` didn't exist yet.
 - **Surface package (annex + `annex.desktop`)** in the `[surface]` repo (`~/Desktop/surface-rt`; its CLAUDE.md
   applies; repo notes `notes/06-package-repo-and-login.md`; the rtshell PKGBUILD there is the pattern; cross-built
@@ -503,7 +503,7 @@ no overlay.
     gone; annex "annexd said bye: Normal" -> Reconnecting screen at once;
   - SIGKILL -> `Restart=on-failure` restarted it **2.1 s** later; annex reconnected, video 0.25 s after the
     new annexd listened.
-- **Install (step 4)**: the package puts the unit in `/usr/lib/systemd/user/`; arch-config enables it with its
+- **Install (step 4)**: the package puts the unit in `/usr/lib/systemd/user/`; system-config enables it with its
   `user-service` template. OpenSnitch will likely prompt once for `/usr/bin/annexd` (rules are per path).
 
 **M3 step 4 (2026-12-12 ~12:20; done, committed as `8145852`, not pushed).** Per PLAN 7.4; the state machine
@@ -737,7 +737,7 @@ pushed, tree clean). The Surface app decodes and shows the stream with the callb
   1-3 s about every 10 min in every presentation mode (a surface-rt issue, unexplained).
 
 1. ~~Finish M1 at the desk~~ done 2026-12-11 (numbers under "M1").
-2. ~~M2~~ done 2026-12-11 (under "M2"), committed (`1d393ef`). Needs the arch-config changes
+2. ~~M2~~ done 2026-12-11 (under "M2"), committed (`1d393ef`). Needs the system-config changes
    applied by the user before a device on the LAN can connect (nftables TCP 47801; OpenSnitch is inactive on the
    PC today, so its rule only matters if it is turned on).
 3. ~~Loss: NACK + retransmit~~ done 2026-12-11 (under "NACK", design in PLAN 4.2); committed as `a98676e`.
@@ -764,7 +764,7 @@ pushed, tree clean). The Surface app decodes and shows the stream with the callb
 
 Decided 2026-12-11 (user: "do what you recommend"): loss = NACK + retransmit; PC RSS budget < 300 MB while
 streaming; decoder (b) own Rust. Decided 2026-12-11: PLAN 4.5.2 edge gestures = (a) bottom edge only (rtshell edge mask for app_id `annex`, to be
-coded in a surface-rt session before M3 step 3). arch-config nftables (TCP 47801) applied by the user 2026-12-11.
+coded in a surface-rt session before M3 step 3). system-config nftables (TCP 47801) applied by the user 2026-12-11.
 Still open (the user's call):
 - Public GitHub repo (`Moudoux/annex`, MIT) or private, and CI: not decided. No remote, no CI yet. If public,
   set `git config user.email` to the noreply address before the first commit.
@@ -790,7 +790,7 @@ Other open items:
 - `scratch/m1/` (gitignored): `motion.sh` (viewer + ffplay pattern moved onto `Virtual-annex` by a KWin
   script), `gst-check.sh` (KWin's stream without annexd, through `pipewiresrc`), logs, dumped `.h264`.
 - `scratch/m0/`: spikes as before; `clip.bgr0` (755 MB) is now `just daemon-clip`'s source, keep it.
-- arch-config (uncommitted there, the user applies with taskpod): `arch/files/etc/nftables.conf` `lan` chain
+- system-config (uncommitted there, the user applies with taskpod): `arch/files/etc/nftables.conf` `lan` chain
   accepts TCP 47801 (annexd control) from the LAN; `arch/files/etc/opensnitchd/rules/allow-annex.json` allows
   annexd (`/usr/bin` and dev builds) and annex-view (dev builds) to 127.0.0.1, 192.168.1.x and
   255.255.255.255; `arch/security.task` comment updated. `nft -c` needs root: the user checks it.
@@ -1170,7 +1170,7 @@ Send); annex-view pairing, `Frames` (buffered reader keeping partial input acros
 - **LAN**: annexd listens on 0.0.0.0:47801 and broadcasts the beacon (real public key, no flags) to
   255.255.255.255 **and** 127.0.0.1: the PC's nftables input chain (policy drop, `iif lo` accepted) drops its
   own looped-back broadcast, which arrives on enp6s0, so a local annex-view saw nothing until the loopback copy.
-  Local discovery and silent reconnect checked; a LAN device needs the arch-config nftables rule applied.
+  Local discovery and silent reconnect checked; a LAN device needs the system-config nftables rule applied.
 - Gotchas found: ashpd 0.14's `remote_desktop` feature doesn't build without `screencast`; ashpd 0.14 uses
   zbus 6 (`zbus::Variant`, no `gen_blocking`).
 - Logs: `scratch/m2/` (annexd*.log, view*.log).
@@ -1610,5 +1610,5 @@ On the Surface: test clips in `/tmp` (tmpfs, gone after reboot): `clip-*.h264`, 
 
 - ~~Edge gestures while annex is in front (PLAN 4.5.2)~~ decided 2026-12-11: bottom edge only.
 - ~~M1 needs: one LAN-only nftables rule for annexd's TCP port and an OpenSnitch rule
-  (arch-config)~~ applied by the user 2026-12-11.
+  (system-config)~~ applied by the user 2026-12-11.
 - Wi-Fi power save without root.

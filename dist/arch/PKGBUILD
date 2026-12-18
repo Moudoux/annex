@@ -1,4 +1,4 @@
-# annexd, the PC side of annex: streams a KWin virtual monitor to the Surface RT. Built by arch-config's
+# annexd, the PC side of annex: streams a KWin virtual monitor to the Surface RT. Built by system-config's
 # `github` template at a pinned commit, or by hand from this directory with `makepkg -si`. The Surface app
 # (crates/annex) is packaged in the Surface's [surface] repo, not here.
 #

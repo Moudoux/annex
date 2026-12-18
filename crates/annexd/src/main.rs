@@ -51,7 +51,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Where annexd listens: every interface (the LAN), now that everything is encrypted and
 /// new keys need Accept. The beacon is broadcast to 255.255.255.255. The firewall
-/// (arch-config nftables `lan` chain) admits TCP 47801 from the LAN only.
+/// (system-config nftables `lan` chain) admits TCP 47801 from the LAN only.
 /// `ANNEX_BIND` (debugging) replaces it: with 127.0.0.1 no other device sees annexd.
 const BIND_ADDR: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 

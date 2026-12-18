@@ -40,8 +40,8 @@ Cargo workspace (PLAN.md section 5):
 - `dist/icons/`: the app icon (README, package) and the tray's state icons; the `ColorScheme-*` classes in them let
   Plasma recolour them. `ANNEX_ICONS=<dir>` finds them without the package (`just daemon` sets it).
 - `dist/annexd.service`: systemd user unit (M4; enabled at login with the Plasma session, installed by the
-  PC package through arch-config).
-- `dist/arch/PKGBUILD`: the PC package `annexd` (built by arch-config's `annex` task at a pinned, pushed commit). The
+  PC package through system-config).
+- `dist/arch/PKGBUILD`: the PC package `annexd` (built by system-config's `annex` task at a pinned, pushed commit). The
   Surface package `annex` is `~/Desktop/surface-rt/build/repo/annex/PKGBUILD` (cross-built from a pinned commit).
 
 ## Commands
@@ -84,7 +84,7 @@ Cargo workspace (PLAN.md section 5):
 - **Nothing unpaired can inject input or see the screen.** Unknown keys need Accept on the
   PC (code shown on both). All traffic is Noise-encrypted.
 - **No configuration needed**; env vars only for debugging.
-- **No root at run time.** System changes go to arch-config (PC) or a user-run script on the
+- **No root at run time.** System changes go to system-config (PC) or a user-run script on the
   Surface.
 
 ## Working rules
@@ -94,7 +94,7 @@ Cargo workspace (PLAN.md section 5):
 - Global rules apply: no sudo, never read secrets (everything in `~/.local/state/annex/` and
   `~/.local/state/annex-view/` (keys, peers, the portal restore token) is secret: never print
   or copy it; test stores under `scratch/` are throwaway), no commits unless asked in that
-  request, system changes through arch-config.
+  request, system changes through system-config.
 - The Surface: the user powers it on and runs boot/exploit and root scripts. Claude may run
   non-root commands over SSH, including starting/stopping rtshell. Details and facts live in
   `~/Desktop/surface-rt` (STATUS.md, DESKTOP-SHELL.md, notes/); its CLAUDE.md applies when
@@ -112,7 +112,7 @@ Cargo workspace (PLAN.md section 5):
   which KWin 6.8 only hides from sandboxed clients (no .desktop file needed).
 - KScreen remembers a virtual output's position and rotation by name: set rotation
   explicitly at start.
-- The PC's nftables drops inbound LAN traffic except a few ports (arch-config
+- The PC's nftables drops inbound LAN traffic except a few ports (system-config
   `files/etc/nftables.conf`); OpenSnitch prompts for new outbound programs.
 - Throwaway spikes live in `scratch/` (gitignored): `m0` (`vout`, `touch`, `vdec`,
   `nvenc_bench`, `clip.bgr0`), `m1` (test scripts, logs).

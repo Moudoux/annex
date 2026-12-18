@@ -34,7 +34,7 @@ annex-view on loopback; next-session.md has the numbers). M2 done 2026-12-11 (pa
    finger lands, never waiting for the PC.
 8. **PC side: Wayland + KDE Plasma 6 only.** Daemon/CLI only, no GUI. (decided 2026-12-10)
 9. **No root at run time** on either machine. Anything that needs a system change (a
-   package, a udev rule) goes through arch-config (PC) or the `[surface]` repo / user-run
+   package, a udev rule) goes through system-config (PC) or the `[surface]` repo / user-run
    scripts (Surface).
 
 ## 2. Targets and budget
@@ -76,7 +76,7 @@ PC (checked):
   file. The old `X-KDE-Wayland-Interfaces` note doesn't apply to unsandboxed apps. (M0.4)
 - KScreen remembers a virtual output's position and rotation by name (`Virtual-<name>`):
   same name = same place next time. (M0.4)
-- The inbound firewall (arch-config `files/etc/nftables.conf`) drops everything from the LAN
+- The inbound firewall (system-config `files/etc/nftables.conf`) drops everything from the LAN
   except mDNS and Spotify; OpenSnitch asks about new outbound programs.
 - PC is wired (192.168.1.159/24); the Surface joins over Wi-Fi on the same /24.
 
@@ -260,7 +260,7 @@ PC (annexd)                                          Surface (annex)
 - The virtual monitor exists only while a Surface is connected (stream closed on
   disconnect, so KDE removes the monitor and moves windows back).
 - Firewall: the Surface's TCP connection to annexd's port needs one LAN-only accept rule in
-  arch-config's nftables.conf (`lan` chain), and OpenSnitch an allow rule for annexd. Video
+  system-config's nftables.conf (`lan` chain), and OpenSnitch an allow rule for annexd. Video
   is sent from the PC (outbound), so it needs no inbound rule. (M1)
 - Runs as a systemd user service; logs to the journal.
 - Tray icon (`tray.rs`, added 2026-12-13; texts in `status.rs`): a StatusNotifierItem written on `zbus` (its `service`
@@ -572,11 +572,11 @@ thread, UDP thread: replay -> decrypt -> reassembly -> NACK), `decode/` (ported 
    **M3 done.**
 Not in M3: rotation, Wi-Fi power save via NetworkManager, `--stats` polish.
 **M4: polish.** Latency/frame-drop stats (`annex --stats`), loss recovery tuning, systemd
-user unit, `.desktop`, PKGBUILDs (PC: arch-config; Surface: `[surface]` repo).
+user unit, `.desktop`, PKGBUILDs (PC: system-config; Surface: `[surface]` repo).
 Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the user brings it up):
 1. systemd user unit `dist/annexd.service`, **enabled at every login** (tied to
    `graphical-session.target`, restart on failure; beacon always on, the virtual monitor only while a
-   Surface is connected), installed through arch-config. Measure annexd's idle cost first.
+   Surface is connected), installed through system-config. Measure annexd's idle cost first.
    **Built and tested 2026-12-12** (next-session "M4 step 1"): idle < 0.02 % of a core, 2.3 wakeups/s;
    SIGTERM -> Bye -> stopped in 160 ms; restart on failure 2.1 s. Installed with the step 4 package.
 2. `annex --stats`: **the 5-s statistics lines (also when started from Home) plus a per-session summary**
@@ -591,9 +591,9 @@ Steps (agreed with the user 2026-12-12, after M3; rotation postponed until the u
    ~0.5 s; 10-minute Wi-Fi run: 0 frames lost, the NACK give-up never reached, so no loss tuning.
    Found in that run: the display misses invariant 1 on that day's channel with no loss (mailbox edge pairs);
    **fixed 2026-12-12** with the elastic FIFO as the default presentation (4.4).
-4. PKGBUILDs (annexd + unit: arch-config; annex + `.desktop`: `[surface]`), after the font's full OFL
+4. PKGBUILDs (annexd + unit: system-config; annex + `.desktop`: `[surface]`), after the font's full OFL
    text is added; source github.com/Moudoux/annex (public, 2026-12-12).
-   **Written and test-built 2026-12-12** (next-session "M4 step 4"): `dist/arch/PKGBUILD` (annexd; arch-config task
+   **Written and test-built 2026-12-12** (next-session "M4 step 4"): `dist/arch/PKGBUILD` (annexd; system-config task
    `annex` in kde.task via the `github` template), surface-rt `build/repo/annex/PKGBUILD` (cross-built
    from a pinned commit) + `install-annex.sh`; `LICENSE` (MIT) and `fonts/OFL.txt` added; both build from GitHub at the
    step 4 commit. Installing is the user's (taskpod on the PC, install-annex.sh on the Surface).
